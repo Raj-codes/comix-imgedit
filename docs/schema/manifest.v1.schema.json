@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://comix-imgedit.local/schema/manifest.v1.schema.json",
+  "title": "Comix ImgEdit Manifest v1",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version",
+    "project_id",
+    "mode",
+    "canvas",
+    "coverage_rule",
+    "segments"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "project_id": { "type": "string", "minLength": 1 },
+    "app": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "name": { "type": "string" },
+        "version": { "type": "string" }
+      }
+    },
+    "mode": { "enum": ["patch", "partition"] },
+    "canvas": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["width", "height", "pixel_format", "alpha", "color_space"],
+      "properties": {
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "pixel_format": { "enum": ["RGBA8", "RGBA16"] },
+        "alpha": { "const": "straight" },
+        "color_space": { "type": "string", "minLength": 1 },
+        "icc_profile": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "embedded": { "type": "boolean" },
+            "path": { "type": ["string", "null"], "pattern": "^(?!/)(?![A-Za-z]:)[^\\\\]*$" },
+            "sha256": { "type": ["string", "null"] }
+          }
+        }
+      }
+    },
+    "base": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "properties": {
+        "path": { "$ref": "#/$defs/relPathOrNull" },
+        "raster_sha256": { "type": ["string", "null"] },
+        "source_filename": { "type": ["string", "null"] },
+        "orientation_applied": { "type": "integer", "minimum": 1, "maximum": 8 }
+      }
+    },
+    "coverage_rule": { "type": "string", "minLength": 1 },
+    "generator": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "required": ["type", "seed", "params", "algorithm_version"],
+      "properties": {
+        "type": { "type": "string" },
+        "seed": { "type": "integer" },
+        "params": { "type": "object" },
+        "algorithm_version": { "type": "string" }
+      }
+    },
+    "ownership": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["path", "id_table"],
+      "properties": {
+        "path": { "$ref": "#/$defs/relPath" },
+        "id_table": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "pattern": "^s[0-9]{4,}$" }
+        }
+      }
+    },
+    "next_segment_seq": { "type": "integer", "minimum": 1 },
+    "segments": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/segment" }
+    }
+  },
+  "$defs": {
+    "relPath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?![A-Za-z]:)[^\\\\]+$"
+    },
+    "relPathOrNull": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/relPath" }
+      ]
+    },
+    "rectI": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y", "w", "h"],
+      "properties": {
+        "x": { "type": "integer", "minimum": 0 },
+        "y": { "type": "integer", "minimum": 0 },
+        "w": { "type": "integer", "minimum": 1 },
+        "h": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "contentRef": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["path", "raster_sha256"],
+      "properties": {
+        "path": { "$ref": "#/$defs/relPath" },
+        "raster_sha256": { "type": "string", "minLength": 1 },
+        "imported_from": { "type": ["string", "null"] },
+        "imported_at": { "type": ["string", "null"] }
+      }
+    },
+    "segment": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["id", "name", "kind", "state", "z", "bbox", "export_rect", "mask"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^s[0-9]{4,}$" },
+        "name": { "type": "string" },
+        "kind": { "enum": ["rect", "ellipse", "polygon", "bezier", "freehand", "partition"] },
+        "state": { "enum": ["draft", "exported", "edited", "replaced", "missing", "rejected"] },
+        "z": { "type": "integer" },
+        "bbox": { "$ref": "#/$defs/rectI" },
+        "export_rect": { "$ref": "#/$defs/rectI" },
+        "geometry": { "type": ["object", "null"] },
+        "mask": {
+          "type": "object",
+          "additionalProperties": true,
+          "required": ["encoding"],
+          "properties": {
+            "encoding": { "enum": ["full_rect", "png_gray8_binary"] },
+            "path": { "$ref": "#/$defs/relPathOrNull" },
+            "coverage_rule": { "type": "string" },
+            "area_px": { "type": "integer", "minimum": 0 },
+            "raster_sha256": { "type": ["string", "null"] }
+          }
+        },
+        "content": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "original": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/contentRef" }] },
+            "current": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/contentRef" }] }
+          }
+        },
+        "feather": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "radius_px": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "context_margin_px": { "type": "integer", "minimum": 0 },
+        "revision": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

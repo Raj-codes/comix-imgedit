@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+.mypy_cache/
+htmlcov/
+.coverage
+
+# Build / Packaging
+build/
+dist/
+*.spec.bak
+
+# Local read-only test images (A2: never commit or show in README)
+test-image/
+
+# Generated temp outputs
+tmp/
+*.tmp
+*.cxproj/
+*.cxpz
+*.log
+
+# OS / IDE
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
