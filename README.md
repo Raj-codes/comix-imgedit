@@ -1,16 +1,21 @@
-# Comix ImgEdit
+# Comix Fix (`comix-imgedit`)
 
-Windows-first, offline desktop app for cutting images into pixel-exact segments, editing pieces in Krita, and reinserting them with zero alignment drift.
+<p align="left">
+  <img src="assets/comix-fix.png" alt="Comix Fix icon" width="72" />
+</p>
+
+Windows-first, offline desktop app for cutting images into pixel-exact segments (rectangles, squares, ellipses, polygons, Bézier curves), editing pieces in Krita or any external editor, and reinserting them with zero manual alignment.
 
 ## Screenshots
 
-![Main window with selection and inspector](docs/screenshots/main_window.png)
-![Replace review modal with diff heatmap](docs/screenshots/replace_review.png)
-![Multi-segment batch list with mixed shapes and status chips](docs/screenshots/batch_segments.png)
-![Seeded cubic Bezier jigsaw partition](docs/screenshots/jigsaw_partition.png)
+![Main window — rectangular Eyes selection ready to export](docs/screenshots/main_window.png)
+![Replace review — in-context diff heatmap and validation before applying](docs/screenshots/replace_review.png)
+![Multi-segment portrait retouching — rectangles, squares, and curved cheek patch](docs/screenshots/batch_segments.png)
 ![Manifest-only reconstruction coverage report](docs/screenshots/reconstruction_coverage.png)
 
 ## Quick Start
+
+Run the packaged Windows executable (`dist/comix-fix/comix-fix.exe`), or run from source:
 
 ```powershell
 uv venv .venv --managed-python --python 3.12
@@ -18,24 +23,25 @@ uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
 .venv\Scripts\python.exe -m comix_imgedit
 ```
 
-Run tests, lint, benchmarks, and packaging:
+Build the standalone executable, run tests, lint, and benchmarks:
 
 ```powershell
+.venv\Scripts\pyinstaller.exe --noconfirm comix-fix.spec
+dist\comix-fix\comix-fix.exe
+
 $env:QT_QPA_PLATFORM = "offscreen"
 .venv\Scripts\python.exe -m pytest -q
 .venv\Scripts\ruff.exe check .
 .venv\Scripts\python.exe scripts/bench.py --strict
-.venv\Scripts\pyinstaller.exe --noconfirm comix-fix.spec
-dist\comix-fix\comix-fix.exe
 ```
 
-## Workflow
+## Round-Trip Workflow
 
-1. **Open** a PNG/JPEG (EXIF orientation resolved once into canonical straight-alpha RGBA8).
-2. **Segment** with manual tools (`Rect`, `Ellipse`, `Polygon`, `Bézier`, `Freehand`, `Cut`), exact integer inspector inputs, or **Generate…** (Grid, Tile, seeded BSP, seeded Jigsaw).
-3. **Export piece** (or **Export all**) to native-size lossless PNGs with separate authoritative masks; placement freezes permanently on export.
-4. **Edit in Krita** and save — the app watches the file, opens **Replace review** (A/B `Tab`, Swipe, Diff heatmap), validates size/ID/profile, and applies non-destructively over the locked base.
-5. **Save / Rebuild** — save `.cxproj/` or portable `.cxpz` bundles, undo/redo via content-addressed blobs, and reconstruct the full canvas even when `base.png` is absent (with explicit coverage reporting).
+1. **Open** a PNG/JPEG (orientation resolved once into canonical straight-alpha RGBA8).
+2. **Select** a region with `Rect (M)`, `Ellipse (E)`, `Polygon (P)`, `Bézier (B)`, `Freehand (L)`, or exact `X/Y/W/H` values in the right inspector.
+3. **Export piece** (or **Edit in Krita**, auto-detected from `B:\apps\Krita\bin\krita.exe`, standard folders, `PATH`, or `COMIX_KRITA_PATH`) to save a native-size lossless PNG. Placement freezes on export.
+4. **Edit & Save** in your external editor without changing canvas dimensions, then click **Replace…** (or drop the edited PNG onto the segment / let the Krita watcher open **Replace review** automatically). Inspect A/B (`Tab`), Swipe, or Diff heatmap, then click **Apply**.
+5. **Export image** to write the lossless full-canvas PNG (pixels outside the mask remain bit-identical), or save `.cxproj/` / `.cxpz` bundles for multi-piece batch editing and base-free reconstruction.
 
 ## Documentation
 
@@ -49,5 +55,4 @@ dist\comix-fix\comix-fix.exe
 - No automatic rotation, flip, or crop repair by design — Replace review in context is the safeguard.
 - External editors may crop, resize, drop alpha, strip `tEXt` metadata, or discard RGB under `alpha == 0`; the app detects and rejects/flags mismatches rather than silently repairing them.
 - JPEG sources are decoded once into `base.png`; other decoders may yield slightly different pixels.
-- Memory scales linearly with canvas size; canvases above ~16k×16k are untested.
-- Batch ID matching is case-insensitive with lowercase IDs (`s0001`).
+- Canvases above ~16k×16k are untested. Batch ID matching is case-insensitive with lowercase IDs (`s0001`).

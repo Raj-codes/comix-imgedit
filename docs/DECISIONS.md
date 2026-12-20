@@ -3,8 +3,8 @@
 | ID | Topic | Decision | Rationale / Notes |
 |---|---|---|---|
 | A1 | GitHub repo visibility | **Override:** `Raj-codes/comix-imgedit`, **public** | User explicitly requested public repo instead of brief default (private). |
-| A2 | `test-image/` fixtures | Gitignored; never committed or shown in README | User confirmed. README screenshots use a generated synthetic demo image. |
-| A3 | Krita detection | Auto-detect `C:\Program Files\Krita (x64)\bin\krita.exe`, glob `Krita*`, `%LOCALAPPDATA%\Programs\Krita*`, and `PATH` | Auto-skip AT-16 if absent; always report skip honestly. |
+| A2 | `test-image/` fixtures | Raw `test-image/` directory stays gitignored; **updated per user request:** README screenshots showcase realistic portrait retouching on `image_6139b41b.png` (with synthetic fallback if absent). | User explicitly requested showcasing realistic segments on `image_6139b41b.png`. |
+| A3 | Krita detection | Auto-detect `COMIX_KRITA_PATH`, `B:\apps\Krita\bin\krita.exe`, `C:\Program Files\Krita (x64)\bin\krita.exe`, glob `Krita*`, `%LOCALAPPDATA%\Programs\Krita*`, and `PATH`; strip Qt6/offscreen env vars on launch. | Confirmed live at `B:\apps\Krita\bin\krita.exe`; `AT-16` runs and passes cleanly. |
 | A4 | Grid remainder rule | `base = W // cols`, `r = W % cols`; first `r` columns get `base + 1` (same for rows) | Example: 1000 px / 3 = 334, 333, 333. Deterministic, zero gaps. |
 | A5 | Tile grid remainder | Last row/column get partial tiles; optional merge into previous tile | Preserves exact tile dimensions elsewhere. |
 | A6 | Deterministic PRNG | Pure-Python `SplitMix64` with explicit 64-bit masking + unbiased `randint` | Independent of Python/NumPy RNG version changes. |
@@ -19,6 +19,7 @@
 | D7 | Default Git branch | `main` (`git init -b main`, overriding local `master` default). | Matches brief conventions. |
 | D8 | Standalone Python runtime | `uv`-managed CPython 3.12.16 (`--managed-python`) instead of Anaconda base. | Anaconda's `msvcp140.dll` (`14.44.35208.0`) collided with PySide6 6.12.1 (`14.44.35211.0`, `WinError 127`). Standalone Python also keeps PyInstaller clean and runs inside the sandbox. |
 | D9 | Packaged executable (`comix-fix`) | `comix-fix.spec` builds `dist/comix-fix/comix-fix.exe` (`console=False`) and filters out Conda/PATH `icu*.dll` binaries from `a.binaries`. | PyInstaller otherwise pulled Anaconda's `icuuc.dll`/`icudt73.dll` from `PATH`, shadowing Windows's native `System32\icuuc.dll` required by Qt 6.12 (`WinError 127`). Filtering them fixes real Windows GUI startup and saves ~35 MB. |
+| D10 | Application icon | Generated `assets/comix-fix.ico` (16–256 px) + `assets/comix-fix.png` via `scripts/make_icon.py`; embedded in `comix-fix.exe` and set via `window.setWindowIcon`. | Unique comic-panel + detached pixel-registration patch icon. |
 
 ## Known Limitations
 - MVP assigns ICC profiles rather than converting between color spaces; non-sRGB sources display accurately only in color-managed viewers.

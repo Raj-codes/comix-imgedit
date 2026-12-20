@@ -11,8 +11,20 @@ from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer, Signal
 
 
 def detect_krita_path() -> Path | None:
-    """Auto-detect Krita executable across standard Windows installation roots and PATH."""
-    candidates: list[Path] = [Path(r"C:\Program Files\Krita (x64)\bin\krita.exe")]
+    """Auto-detect Krita executable across configured/standard Windows roots and PATH."""
+    candidates: list[Path] = []
+
+    env_override = os.environ.get("COMIX_KRITA_PATH")
+    if env_override:
+        candidates.append(Path(env_override))
+
+    candidates.extend(
+        [
+            Path(r"B:\apps\Krita\bin\krita.exe"),
+            Path(r"B:\apps\Krita\krita.exe"),
+            Path(r"C:\Program Files\Krita (x64)\bin\krita.exe"),
+        ]
+    )
 
     prog_files = Path(r"C:\Program Files")
     if prog_files.is_dir():
@@ -38,10 +50,13 @@ def detect_krita_path() -> Path | None:
 
 
 def launch_krita(krita_path: Path | str, file_path: Path | str) -> subprocess.Popen[bytes]:
-    """Launch Krita asynchronously with the exported segment piece path."""
+    """Launch Krita asynchronously with a clean Qt environment (no Qt6/offscreen leakage)."""
     exe = Path(krita_path)
     target = Path(file_path)
-    return subprocess.Popen([str(exe), str(target)])
+    env = os.environ.copy()
+    for key in ("QT_QPA_PLATFORM", "QT_QPA_FONTDIR", "QT_PLUGIN_PATH", "QML2_IMPORT_PATH"):
+        env.pop(key, None)
+    return subprocess.Popen([str(exe), str(target)], env=env)
 
 
 class PieceFileWatcher(QObject):

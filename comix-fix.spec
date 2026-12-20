@@ -14,6 +14,14 @@ a = Analysis(
             str(ROOT / "docs" / "schema" / "manifest.v1.schema.json"),
             "docs/schema",
         ),
+        (
+            str(ROOT / "assets" / "comix-fix.ico"),
+            "assets",
+        ),
+        (
+            str(ROOT / "assets" / "comix-fix.png"),
+            "assets",
+        ),
     ],
     hiddenimports=[
         "png",
@@ -61,6 +69,7 @@ exe = EXE(
     strip=False,
     upx=False,
     console=False,
+    icon=str(ROOT / "assets" / "comix-fix.ico"),
 )
 
 coll = COLLECT(

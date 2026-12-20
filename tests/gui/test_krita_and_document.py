@@ -158,7 +158,10 @@ def test_detect_and_launch_krita(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         mock_popen.return_value = mock_proc
         proc = launch_krita(fake_krita, sample_png)
         assert proc is mock_proc
-        mock_popen.assert_called_once_with([str(fake_krita), str(sample_png)])
+        mock_popen.assert_called_once()
+        call_args, call_kwargs = mock_popen.call_args
+        assert call_args == ([str(fake_krita), str(sample_png)],)
+        assert "QT_QPA_PLATFORM" not in call_kwargs.get("env", {})
 
 
 def test_piece_file_watcher_atomic_temp_rename_save(qtbot, tmp_path: Path) -> None:

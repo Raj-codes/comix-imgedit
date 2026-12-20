@@ -973,8 +973,14 @@ def test_at16_krita_cli_headless_round_trip(
     out_png = tmp_path / "krita_out.png"
     codec.save_png(piece, in_png)
 
+    import os
+
+    krita_env = os.environ.copy()
+    for key in ("QT_QPA_PLATFORM", "QT_QPA_FONTDIR", "QT_PLUGIN_PATH", "QML2_IMPORT_PATH"):
+        krita_env.pop(key, None)
     proc = subprocess.run(
         [str(krita_exe), str(in_png), "--export", "--export-filename", str(out_png)],
+        env=krita_env,
         capture_output=True,
         text=True,
         timeout=90,

@@ -9,12 +9,32 @@ import tempfile
 from pathlib import Path
 
 
+def _resolve_app_icon_path() -> Path | None:
+    roots: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        roots.append(Path(meipass))
+    roots.append(Path(__file__).resolve().parents[2])
+    for root in roots:
+        for rel in ("assets/comix-fix.ico", "assets/comix-fix.png"):
+            cand = root / rel
+            if cand.is_file():
+                return cand
+    return None
+
+
 def build_main_window():
+    from PySide6.QtGui import QIcon
+
     from comix_imgedit.core import Engine
     from comix_imgedit.io import Codec, ProjectStore
     from comix_imgedit.ui.main_window import MainWindow
 
-    return MainWindow(engine=Engine(), codec=Codec(), store=ProjectStore())
+    win = MainWindow(engine=Engine(), codec=Codec(), store=ProjectStore())
+    icon_path = _resolve_app_icon_path()
+    if icon_path is not None:
+        win.setWindowIcon(QIcon(str(icon_path)))
+    return win
 
 
 def _run_self_test(window, app, out_json: Path | None) -> int:
