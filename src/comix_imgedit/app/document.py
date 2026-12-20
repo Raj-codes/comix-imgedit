@@ -313,6 +313,7 @@ class DocumentController:
         self.ownership_map: np.ndarray | None = None
         self.reconstruction_mode: bool = False
         self.last_coverage_report: CoverageReport | None = None
+        self.roi: RectI | None = None
         self.undo_stack = UndoStack()
 
     @property
@@ -1661,6 +1662,135 @@ class DocumentController:
             rejected=rejected,
             unchanged=tuple(unchanged),
         )
+
+    def set_segment_feather(self, seg_id: str, enabled: bool, radius_px: int) -> SegmentRecord:
+        """Toggle opt-in patch-mode feather (explicitly disallowed in partition mode)."""
+        self._require_open()
+        assert self.manifest is not None
+        if self.manifest.mode == "partition":
+            raise ComixError(
+                ErrorCode.E_INVALID_GEOMETRY,
+                "Feathering is disabled in partition mode to prevent adjacent seams.",
+            )
+        seg = self.get_segment(seg_id)
+        radius = max(0, int(radius_px))
+        from comix_imgedit.contracts import FeatherSpec
+
+        seg.feather = FeatherSpec(enabled=bool(enabled), radius_px=radius)
+        self.refresh_composite_region(seg.export_rect)
+        self.persist_manifest()
+        return seg
+
+    def set_segment_context_margin(self, seg_id: str, margin_px: int) -> SegmentRecord:
+        """Update opt-in context margin on a draft segment, clamping export_rect to canvas."""
+        self._require_open()
+        assert self.manifest is not None
+        seg = self.get_segment(seg_id)
+        if (
+            seg.state != SegmentState.DRAFT
+            or seg.content.original is not None
+            or seg.content.current is not None
+        ):
+            raise ComixError(
+                ErrorCode.E_INVALID_GEOMETRY,
+                f"Segment {seg.id} placement is locked; duplicate it as a new segment "
+                "to change context margin.",
+            )
+        if margin_px < 0:
+            raise ComixError(
+                ErrorCode.E_INVALID_GEOMETRY,
+                f"Context margin must be >= 0 px, got {margin_px}.",
+            )
+        cw, ch = self.manifest.canvas.width, self.manifest.canvas.height
+        from comix_imgedit.core.compositor import compute_context_export_rect
+
+        seg.context_margin_px = int(margin_px)
+        seg.export_rect = compute_context_export_rect(seg.bbox, int(margin_px), cw, ch)
+        if self.base_raster is not None:
+            mask = self._get_segment_mask(seg)
+            self.patches[seg.id] = self.engine.extract_patch(
+                self.base_raster.data, seg.export_rect, mask=mask, bbox=seg.bbox
+            )
+        self.persist_manifest()
+        return seg
+
+    def apply_generator_layout(self, generator_type: str, **params) -> list[SegmentRecord]:
+        """Generate and install a deterministic partition ownership layout."""
+        self._require_open()
+        assert self.manifest is not None
+        from comix_imgedit.core.generators import (
+            generate_bsp_rects,
+            generate_grid_rows_cols,
+            generate_grid_tiles,
+            generate_jigsaw_grid,
+        )
+
+        cw, ch = self.manifest.canvas.width, self.manifest.canvas.height
+        roi = params.get("roi")
+        start_seq = self.manifest.next_segment_seq
+        if generator_type == "grid_rows_cols":
+            own, id_tbl, segs, masks, spec = generate_grid_rows_cols(
+                cw, ch, int(params["rows"]), int(params["cols"]), roi=roi, start_seq=start_seq
+            )
+        elif generator_type == "grid_tiles":
+            own, id_tbl, segs, masks, spec = generate_grid_tiles(
+                cw,
+                ch,
+                int(params["tile_w"]),
+                int(params["tile_h"]),
+                merge_remainder=bool(params.get("merge_remainder", False)),
+                roi=roi,
+                start_seq=start_seq,
+            )
+        elif generator_type == "bsp_rects":
+            own, id_tbl, segs, masks, spec = generate_bsp_rects(
+                cw,
+                ch,
+                int(params["target_pieces"]),
+                int(params.get("seed", 0)),
+                min_size=int(params.get("min_size", 32)),
+                max_size=params.get("max_size"),
+                roi=roi,
+                start_seq=start_seq,
+            )
+        elif generator_type == "jigsaw_grid":
+            own, id_tbl, segs, masks, spec = generate_jigsaw_grid(
+                cw,
+                ch,
+                int(params["rows"]),
+                int(params["cols"]),
+                int(params.get("seed", 0)),
+                tab_ratio=float(params.get("tab_ratio", 0.22)),
+                roi=roi,
+                start_seq=start_seq,
+            )
+        else:
+            raise ComixError(
+                ErrorCode.E_INVALID_GEOMETRY,
+                f"Unknown generator type '{generator_type}'.",
+            )
+
+        self.manifest.mode = "partition"
+        self.manifest.generator = spec
+        self.manifest.ownership_path = "ownership.png"
+        self.manifest.ownership_id_table = id_tbl
+        self.manifest.segments = list(segs)
+        self.manifest.next_segment_seq = start_seq + len(segs)
+        self.ownership_map = own
+        self.masks = dict(masks)
+        self.patches = {}
+        if self.base_raster is not None:
+            for seg in segs:
+                self.patches[seg.id] = self.engine.extract_patch(
+                    self.base_raster.data,
+                    seg.export_rect,
+                    mask=self.masks.get(seg.id),
+                    bbox=seg.bbox,
+                )
+            self.composite_raster = self.base_raster.data.copy()
+        self.undo_stack.clear()
+        self.persist_manifest()
+        return list(segs)
 
     def _require_open(self) -> None:
         if not self.is_open:

@@ -290,6 +290,10 @@ class ViewportWidget(QWidget):
             list[tuple[float, float, float, float]],
         ] = {}
         self._overlap_rects: list[RectI] = []
+        self._roi: RectI | None = None
+        self._snap_edges_enabled: bool = False
+        self._min_size_px: int = 1
+        self._max_size_px: int = 0  # 0 = unbounded
 
         self._checker_brush: QBrush = _make_checker_brush(10)
         self._overlap_brush: QBrush = _make_overlap_stripe_brush()
@@ -531,6 +535,53 @@ class ViewportWidget(QWidget):
         cy = max(0.0, min(float(self._canvas_h), float(cy)))
         return (round(cx, 3), round(cy, 3))
 
+    def set_roi(self, roi: RectI | None) -> None:
+        self._roi = roi
+        self.update()
+
+    @property
+    def roi(self) -> RectI | None:
+        return self._roi
+
+    def set_constraints(self, *, snap_edges: bool, min_size: int = 1, max_size: int = 0) -> None:
+        self._snap_edges_enabled = bool(snap_edges)
+        self._min_size_px = max(1, int(min_size))
+        self._max_size_px = max(0, int(max_size))
+
+    def _apply_edge_snap_x(self, cx: float, exclude_id: str | None = None) -> int:
+        val = int(round(cx))
+        if self._snap_edges_enabled and self._segments and self._zoom > 0:
+            tol = 6.0 / self._zoom
+            best = val
+            best_d = tol + 1e-6
+            for seg in self._segments:
+                if exclude_id and seg.id == exclude_id:
+                    continue
+                for edge in (seg.bbox.x, seg.bbox.x2):
+                    d = abs(cx - edge)
+                    if d <= best_d:
+                        best_d = d
+                        best = edge
+            val = best
+        return val
+
+    def _apply_edge_snap_y(self, cy: float, exclude_id: str | None = None) -> int:
+        val = int(round(cy))
+        if self._snap_edges_enabled and self._segments and self._zoom > 0:
+            tol = 6.0 / self._zoom
+            best = val
+            best_d = tol + 1e-6
+            for seg in self._segments:
+                if exclude_id and seg.id == exclude_id:
+                    continue
+                for edge in (seg.bbox.y, seg.bbox.y2):
+                    d = abs(cy - edge)
+                    if d <= best_d:
+                        best_d = d
+                        best = edge
+            val = best
+        return val
+
     def snap_drag_edges(
         self,
         vx0: float,
@@ -538,21 +589,38 @@ class ViewportWidget(QWidget):
         vx1: float,
         vy1: float,
     ) -> RectI | None:
-        """Snap view drag endpoints via nearest-integer round clamped to [0, W] / [0, H]."""
+        """Snap view drag endpoints via nearest-integer round clamped to ROI / [0, W] x [0, H]."""
         if self._canvas_w <= 0 or self._canvas_h <= 0:
             return None
         cx0, cy0 = self.view_to_canonical(vx0, vy0)
         cx1, cy1 = self.view_to_canonical(vx1, vy1)
-        ix0 = max(0, min(self._canvas_w, int(round(cx0))))
-        iy0 = max(0, min(self._canvas_h, int(round(cy0))))
-        ix1 = max(0, min(self._canvas_w, int(round(cx1))))
-        iy1 = max(0, min(self._canvas_h, int(round(cy1))))
+        ix0 = self._apply_edge_snap_x(cx0)
+        iy0 = self._apply_edge_snap_y(cy0)
+        ix1 = self._apply_edge_snap_x(cx1)
+        iy1 = self._apply_edge_snap_y(cy1)
+
+        bx0, by0, bx1, by1 = (
+            (self._roi.x, self._roi.y, self._roi.x2, self._roi.y2)
+            if self._roi is not None
+            else (0, 0, self._canvas_w, self._canvas_h)
+        )
+        ix0 = max(bx0, min(bx1, ix0))
+        iy0 = max(by0, min(by1, iy0))
+        ix1 = max(bx0, min(bx1, ix1))
+        iy1 = max(by0, min(by1, iy1))
         x_lo, x_hi = (ix0, ix1) if ix0 <= ix1 else (ix1, ix0)
         y_lo, y_hi = (iy0, iy1) if iy0 <= iy1 else (iy1, iy0)
         w = x_hi - x_lo
         h = y_hi - y_lo
         if w <= 0 or h <= 0:
             return None
+        if w < self._min_size_px:
+            w = min(self._min_size_px, bx1 - x_lo)
+        if h < self._min_size_px:
+            h = min(self._min_size_px, by1 - y_lo)
+        if self._max_size_px > 0:
+            w = min(w, self._max_size_px)
+            h = min(h, self._max_size_px)
         return RectI(x_lo, y_lo, w, h)
 
     def _compute_ellipse_from_view_drag(
@@ -755,6 +823,13 @@ class ViewportWidget(QWidget):
                 is_draft=is_draft,
                 show_handles=(is_draft and selected.kind == SegmentKind.RECT),
             )
+
+        if self._roi is not None:
+            roi_rect = self.canonical_rect_to_view(self._roi)
+            roi_pen = QPen(QColor("#22d3ee"), 1.6, Qt.PenStyle.DashLine)
+            painter.setPen(roi_pen)
+            painter.setBrush(QColor(34, 211, 238, 18))
+            painter.drawRect(roi_rect)
 
         if self._drag_mode == _DragMode.DRAW_RECT and self._preview_rect is not None:
             self._paint_high_contrast_box(

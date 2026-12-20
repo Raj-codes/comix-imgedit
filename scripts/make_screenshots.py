@@ -674,6 +674,26 @@ def generate_screenshots(out_dir: Path) -> list[Path]:
         if recon_shot is not None:
             written.append(recon_shot)
 
+        # Capture Screenshot 5: Seeded jigsaw partition (`jigsaw_partition.png`)
+        jig_win = _make_MainWindow(main_window_cls, doc_cls, engine, codec, store, project_dir)
+        jig_win.resize(1360, 840)
+        jig_win.show()
+        app.processEvents()
+        if hasattr(jig_win, "open_image_path"):
+            jig_win.open_image_path(demo_path)
+            app.processEvents()
+        if hasattr(jig_win, "apply_generator_params"):
+            jig_win.apply_generator_params(
+                "jigsaw_grid", rows=3, cols=4, seed=20261220, tab_ratio=0.22
+            )
+            app.processEvents()
+            jig_shot = out_dir / "jigsaw_partition.png"
+            sz5 = _save_optimized_png_under_budget(jig_win.grab(), jig_shot)
+            assert sz5 <= MAX_SCREENSHOT_BYTES, f"jigsaw_partition.png exceeded 300 KB ({sz5} B)"
+            written.append(jig_shot)
+        jig_win.close()
+        app.processEvents()
+
     for p in written:
         print(f"[make_screenshots] wrote {p} ({p.stat().st_size} bytes)")
     return written

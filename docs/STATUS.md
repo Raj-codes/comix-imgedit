@@ -1,23 +1,37 @@
 # Project Status — Comix ImgEdit
 
-**Current phase:** Phase 2 [V1] complete (`v0.2.0`)
-**Next phase:** Phase 3 [V1] — generators, constraints, feather/margin, perf & PyInstaller (`v0.3.0`)
+**Current phase:** Phase 3 [V1] complete (`v0.3.0`)
+**Repo:** https://github.com/Raj-codes/comix-imgedit (public)
 
 ## Done
-- **Phase 0:** Git repo (`main`), public GitHub remote (`Raj-codes/comix-imgedit`), standalone `uv`-managed Python 3.12.16 venv, frozen `contracts.py`, `manifest.v1.schema.json`, `fakes.py`, boundary & contract tests.
-- **Phase 1 (`v0.1.0`):** Exact rect patch round-trip, `core/{geometry,hashing,compositor}.py`, `io/{codecs,manifest,store}.py`, `app/{document,krita}.py`, dark-theme PySide6 UI (`viewport`, `inspector`, `replace_review`, `main_window`), fixtures, offscreen screenshots.
-- **Phase 2 (`v0.2.0`):**
-  - `core/`: `rasterizer.py` (deterministic de Casteljau + canonicalized top-left nonzero scanline + pixel-center ellipse), `masks.py` (complementary Cut splitting), `ownership.py` (16-bit ownership map + base-free reconstruction + `CoverageReport`).
-  - `io/`: `bundle.py` (`.cxpz` zip w/ zip-slip rejection + 16-bit grayscale `ownership.png` via `pypng`), `batch.py` (case-insensitive stem ID matching, batch export), extended `store.py` (base-free `load_project`).
-  - `app/` & `ui/`: `Ellipse (E)`, `Polygon (P)`, `Bézier (B)`, `Freehand (L)`, `Cut (C)`, z-order, all 6 status chips, `BatchSummaryDialog`, `ReconstructionDialog` (`Allow incomplete` gate), `.cxproj`/`.cxpz`/batch toolbar.
-  - `docs/manifest-v1.md` and 4 crisp screenshots (`<= 300 KB` each).
-  - `tests/`: **AT-01..AT-07, AT-09..AT-13** green (`0` xfails; `AT-16` honestly skipped because Krita is absent). `ruff check .`: clean.
+- **Phase 0:** Git repo (`main`), standalone `uv`-managed Python 3.12.16 venv (avoids Anaconda MSVC DLL conflict), frozen `contracts.py`, `manifest.v1.schema.json`, `fakes.py`, boundary checks.
+- **Phase 1 (`v0.1.0`):** Exact rect patch round-trip, `core/{geometry,hashing,compositor}.py`, `io/{codecs,manifest,store}.py`, `app/{document,krita}.py`, dark PySide6 UI (`viewport`, `inspector`, `replace_review`, `main_window`).
+- **Phase 2 (`v0.2.0`):** `core/{rasterizer,masks,ownership}.py` (canonicalized top-left nonzero scanline, pixel-center ellipse, Cut, 16-bit ownership map, base-free rebuild), `io/{bundle,batch}.py` (`.cxpz` zip w/ zip-slip guard, 16-bit ownership PNG, stem ID batch matching), vector/cut tools, `BatchSummaryDialog`, `ReconstructionDialog`, `docs/manifest-v1.md`.
+- **Phase 3 (`v0.3.0`):**
+  - `core/prng.py` (`SplitMix64`), `core/generators.py` (Grid A4 remainder, Tile A5 partial/merge, seeded BSP, seeded cubic Bézier Jigsaw), opt-in patch feather (premultiplied float32 strictly inside binary mask, disabled in partition mode), opt-in context margin (`export_rect` clamped to canvas).
+  - `ui/generator_panel.py` (`GeneratorDialog`), edge snapping, ROI overlay, min/max size constraints, two-line segment cards (zero truncation).
+  - `scripts/bench.py`, `scripts/make_screenshots.py` (5 PNGs, all `<= 300 KB`), `tests/acceptance/golden_hashes.json`, `comix_imgedit.spec`.
+  - **Tests:** `181 passed, 1 skipped` (`AT-16` Krita CLI honestly skipped — Krita not installed per A3). `ruff check .`: clean.
+
+## §6.3 Performance Benchmarks (`scripts/bench.py --strict`)
+
+| Benchmark (§6.3) | Measured | Budget | Status |
+|---|---:|---:|:---:|
+| Viewport repaint p95 (pan/zoom, `denmark_manga_panel.png` 1080×1920) | 1.12 ms | <= 16.0 ms | **PASS** |
+| Viewport repaint p95 (pan/zoom, synthetic 7680×4320 8K) | 1.80 ms | <= 33.0 ms | **PASS** |
+| Selection-drag feedback p95 (1080×1920) | 1.40 ms | <= 16.0 ms | **PASS** |
+| Selection-drag feedback p95 (7680×4320 8K) | 1.30 ms | <= 16.0 ms | **PASS** |
+| Patch composite dirty-rect update p95 (1024² on 1080×1920) | 15.15 ms | <= 30.0 ms | **PASS** |
+| Patch composite dirty-rect update p95 (1024² on 7680×4320 8K) | 15.84 ms | <= 30.0 ms | **PASS** |
+| Open Replace review modal p95 (1080×1920) | 8.38 ms | <= 150.0 ms | **PASS** |
+| Open Replace review modal p95 (7680×4320 8K) | 9.44 ms | <= 150.0 ms | **PASS** |
+| Full-canvas PNG export 1080×1920 off-UI-thread (UI dispatch 1.41 ms) | 0.154 s | <= 1.0 s | **PASS** |
+| Cold start (`comix_imgedit --check` subprocess) | 0.451 s | <= 2.5 s | **PASS** |
 
 ## Smoke Test Log
 - **Phase 1:** `(640, 300, 32, 32)` on `denmark_manga_panel.png`, 1-px edit landed strictly at `(651, 307)`; 31×32 crop rejected with `E_SIZE_MISMATCH`.
-- **Phase 2:** Bézier cheek mask (`area=17,144 px`) saved to `.cxproj` on `denmark_manga_panel.png`, deleted `base.png`, reloaded (`base=None`), verified `E_INCOMPLETE_COVERAGE` raised cleanly without `allow_incomplete`.
+- **Phase 2:** Bézier cheek mask (`area=17,144 px`) saved to `.cxproj` on `denmark_manga_panel.png`, `base.png` deleted, reloaded (`base=None`), verified `E_INCOMPLETE_COVERAGE`.
+- **Phase 3:** 512×512 4×4 jigsaw strict rebuild (`sum(masks) == 1`, zero seams, alpha-0 RGB preserved); AT-08 golden hashes verified across subprocess restarts; PyInstaller EXE build checked.
 
-## Known Issues
-- Krita absent from PATH / standard install dirs (`AT-16` auto-skips honestly).
-- Segment list card text slightly clips `"Locked"` badge on narrow widths (queued for Phase 3 polish).
-- Benchmarks (`scripts/bench.py`, `AT-15`) and PyInstaller spec land in Phase 3.
+## Next Steps (`[LATER]`)
+- LittleCMS color-managed ICC conversion, full 16-bit RGBA pipeline, TIFF/PSD/KRA native import, GPU acceleration if >16k canvases require it, Comic Studio integration.

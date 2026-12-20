@@ -1,4 +1,4 @@
-"""Right-hand inspector for exact integer geometry editing, z-order, and segment status list."""
+"""Right-hand inspector for exact integer geometry, patch options, constraints, and segments."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import numpy as np
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -32,7 +33,6 @@ STATE_LABELS: dict[SegmentState, str] = {
     SegmentState.REJECTED: "Rejected",
 }
 
-# Distinct muted dark-theme chip palettes: (background, foreground, border)
 STATE_CHIP_STYLES: dict[SegmentState, tuple[str, str, str]] = {
     SegmentState.DRAFT: ("#1b2638", "#93c5fd", "#2b4263"),
     SegmentState.EXPORTED: ("#2a2416", "#fcd34d", "#5c4a1e"),
@@ -98,7 +98,7 @@ def _make_thumbnail_pixmap(patch: np.ndarray | None, size: int = 36) -> QPixmap:
 
 
 class SegmentRowWidget(QWidget):
-    """Compact row showing thumbnail, ID/kind badge, dimensions/area, lock, and status chip."""
+    """Two-line row avoiding badge truncation: line 1 title + chip, line 2 metadata."""
 
     def __init__(
         self,
@@ -119,15 +119,31 @@ class SegmentRowWidget(QWidget):
 
         text_col = QVBoxLayout()
         text_col.setContentsMargins(0, 0, 0, 0)
-        text_col.setSpacing(2)
+        text_col.setSpacing(3)
 
+        # Line 1: id · name + status chip
         top_line = QHBoxLayout()
         top_line.setContentsMargins(0, 0, 0, 0)
-        top_line.setSpacing(5)
+        top_line.setSpacing(6)
 
         title_lbl = QLabel(f"{segment.id} · {segment.name}")
         title_lbl.setStyleSheet("color: #e6e8ec; font-size: 12px; font-weight: 600;")
-        top_line.addWidget(title_lbl)
+        top_line.addWidget(title_lbl, stretch=1)
+
+        state = SegmentState(segment.state)
+        bg, fg, border = STATE_CHIP_STYLES.get(state, ("#1f2937", "#d1d5db", "#374151"))
+        chip_text = STATE_LABELS.get(state, state.value.title())
+        self.status_chip = QLabel(chip_text)
+        self.status_chip.setStyleSheet(
+            f"background: {bg}; color: {fg}; border: 1px solid {border}; "
+            "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 600;"
+        )
+        top_line.addWidget(self.status_chip)
+
+        # Line 2: kind badge + dims + area + optional Locked badge
+        meta_line = QHBoxLayout()
+        meta_line.setContentsMargins(0, 0, 0, 0)
+        meta_line.setSpacing(5)
 
         kind = SegmentKind(segment.kind)
         kind_text = KIND_LABELS.get(kind, kind.value.title())
@@ -136,7 +152,14 @@ class SegmentRowWidget(QWidget):
             "background: #262932; color: #cbd5e1; border: 1px solid #3a3f4d; "
             "border-radius: 3px; padding: 0px 4px; font-size: 10px; font-weight: 600;"
         )
-        top_line.addWidget(self.kind_badge)
+        meta_line.addWidget(self.kind_badge)
+
+        r = segment.bbox
+        area_px = _segment_area_px(segment)
+        self.coords_lbl = QLabel(f"z:{segment.z} · {r.w}×{r.h} · {area_px:,} px")
+        self.coords_lbl.setStyleSheet("color: #9ca3af; font-size: 10px;")
+        meta_line.addWidget(self.coords_lbl)
+        meta_line.addStretch(1)
 
         locked = _is_segment_locked(segment)
         self.row_lock_badge = QLabel("Locked")
@@ -145,57 +168,47 @@ class SegmentRowWidget(QWidget):
             "border-radius: 3px; padding: 0px 4px; font-size: 10px; font-weight: 600;"
         )
         self.row_lock_badge.setVisible(locked)
-        top_line.addWidget(self.row_lock_badge)
-        top_line.addStretch(1)
-
-        r = segment.bbox
-        area_px = _segment_area_px(segment)
-        self.coords_lbl = QLabel(f"z:{segment.z} · {r.w}×{r.h} · {area_px:,} px")
-        self.coords_lbl.setStyleSheet("color: #9ca3af; font-size: 11px;")
+        meta_line.addWidget(self.row_lock_badge)
 
         text_col.addLayout(top_line)
-        text_col.addWidget(self.coords_lbl)
+        text_col.addLayout(meta_line)
         layout.addLayout(text_col, stretch=1)
 
-        state = SegmentState(segment.state)
-        bg, fg, border = STATE_CHIP_STYLES.get(state, ("#1f2937", "#d1d5db", "#374151"))
-        chip_text = STATE_LABELS.get(state, state.value.title())
-        self.status_chip = QLabel(chip_text)
-        self.status_chip.setStyleSheet(
-            f"background: {bg}; color: {fg}; border: 1px solid {border}; "
-            "border-radius: 4px; padding: 2px 6px; font-size: 11px; font-weight: 600;"
-        )
-        layout.addWidget(self.status_chip, alignment=Qt.AlignmentFlag.AlignVCenter)
 
-
-# Keep Phase 1 alias clean
 _SegmentRowWidget = SegmentRowWidget
 
 
 class InspectorWidget(QWidget):
-    """Exact integer coordinate inspector, z-order controls, and segment list panel."""
+    """Exact integer coordinate inspector, patch options, constraints, and segment list."""
 
     rect_committed = Signal(str, object)
     duplicate_requested = Signal(str)
     segment_selected = Signal(str)
     z_order_changed = Signal(str, int)
+    feather_changed = Signal(str, bool, int)
+    context_margin_changed = Signal(str, int)
+    constraints_changed = Signal(bool, int, int)
+    roi_toggle_requested = Signal()
+    roi_clear_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setMinimumWidth(296)
-        self.setMaximumWidth(348)
+        self.setMinimumWidth(332)
+        self.setMaximumWidth(376)
 
         self._document_open: bool = False
+        self._project_mode: str = "patch"
         self._selected_id: str | None = None
         self._is_locked: bool = False
         self._selected_is_non_rect: bool = False
         self._segment_count: int = 0
         self._selected_z_index: int = -1
         self._syncing_list: bool = False
+        self._syncing_opts: bool = False
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 12, 12, 12)
-        root.setSpacing(10)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(8)
 
         geom_header_row = QHBoxLayout()
         geom_title = QLabel("PLACEMENT (PX)")
@@ -229,12 +242,12 @@ class InspectorWidget(QWidget):
             "border-radius: 6px; }"
         )
         geom_layout = QVBoxLayout(geom_box)
-        geom_layout.setContentsMargins(10, 10, 10, 10)
-        geom_layout.setSpacing(8)
+        geom_layout.setContentsMargins(10, 8, 10, 8)
+        geom_layout.setSpacing(6)
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(6)
+        grid.setVerticalSpacing(5)
 
         self.x_spin = self._create_coord_spinbox()
         self.y_spin = self._create_coord_spinbox()
@@ -286,6 +299,110 @@ class InspectorWidget(QWidget):
 
         root.addWidget(geom_box)
 
+        # Opt-in Patch Controls (Feather & Context margin)
+        opts_box = QFrame()
+        opts_box.setObjectName("inspectorOptsBox")
+        opts_box.setStyleSheet(
+            "QFrame#inspectorOptsBox { background: #202228; border: 1px solid #2f333c; "
+            "border-radius: 6px; }"
+        )
+        opts_layout = QVBoxLayout(opts_box)
+        opts_layout.setContentsMargins(10, 7, 10, 7)
+        opts_layout.setSpacing(5)
+
+        opts_title = QLabel("PATCH OPTIONS (OPT-IN)")
+        opts_title.setStyleSheet(
+            "color: #8b92a0; font-size: 10px; font-weight: 700; letter-spacing: 0.5px;"
+        )
+        opts_layout.addWidget(opts_title)
+
+        feather_row = QHBoxLayout()
+        feather_row.setSpacing(6)
+        self.feather_check = QCheckBox("Feather")
+        self.feather_check.setStyleSheet("color: #d1d5db; font-size: 11px;")
+        self.feather_check.setChecked(False)
+        self.feather_check.setToolTip("Opt-in patch-mode feather kept strictly inside the mask.")
+        self.feather_radius_spin = QSpinBox()
+        self.feather_radius_spin.setRange(0, 64)
+        self.feather_radius_spin.setValue(0)
+        self.feather_radius_spin.setSuffix(" px")
+        self.feather_check.toggled.connect(self._on_feather_ui_changed)
+        self.feather_radius_spin.valueChanged.connect(self._on_feather_ui_changed)
+        feather_row.addWidget(self.feather_check)
+        feather_row.addStretch(1)
+        feather_row.addWidget(self.feather_radius_spin)
+        opts_layout.addLayout(feather_row)
+
+        margin_row = QHBoxLayout()
+        margin_row.setSpacing(6)
+        margin_lbl = QLabel("Context margin")
+        margin_lbl.setStyleSheet("color: #d1d5db; font-size: 11px;")
+        self.margin_spin = QSpinBox()
+        self.margin_spin.setRange(0, 128)
+        self.margin_spin.setValue(0)
+        self.margin_spin.setSuffix(" px")
+        self.margin_spin.setToolTip(
+            "Export surrounding context pixels while compositing strictly inside the mask."
+        )
+        self.margin_spin.valueChanged.connect(self._on_margin_ui_changed)
+        margin_row.addWidget(margin_lbl)
+        margin_row.addStretch(1)
+        margin_row.addWidget(self.margin_spin)
+        opts_layout.addLayout(margin_row)
+
+        root.addWidget(opts_box)
+
+        # Compact Constraints section
+        cons_box = QFrame()
+        cons_box.setObjectName("inspectorConsBox")
+        cons_box.setStyleSheet(
+            "QFrame#inspectorConsBox { background: #202228; border: 1px solid #2f333c; "
+            "border-radius: 6px; }"
+        )
+        cons_layout = QVBoxLayout(cons_box)
+        cons_layout.setContentsMargins(10, 7, 10, 7)
+        cons_layout.setSpacing(5)
+
+        cons_row1 = QHBoxLayout()
+        self.snap_edges_check = QCheckBox("Snap to edges")
+        self.snap_edges_check.setStyleSheet("color: #d1d5db; font-size: 11px;")
+        self.snap_edges_check.toggled.connect(self._on_constraints_ui_changed)
+        self.roi_btn = QPushButton("Set ROI")
+        self.roi_btn.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+        self.roi_btn.clicked.connect(self.roi_toggle_requested.emit)
+        self.roi_clear_btn = QPushButton("Clear")
+        self.roi_clear_btn.setStyleSheet("padding: 2px 7px; font-size: 11px;")
+        self.roi_clear_btn.setVisible(False)
+        self.roi_clear_btn.clicked.connect(self.roi_clear_requested.emit)
+        cons_row1.addWidget(self.snap_edges_check)
+        cons_row1.addStretch(1)
+        cons_row1.addWidget(self.roi_btn)
+        cons_row1.addWidget(self.roi_clear_btn)
+        cons_layout.addLayout(cons_row1)
+
+        cons_row2 = QHBoxLayout()
+        cons_row2.setSpacing(6)
+        min_lbl = QLabel("Min")
+        min_lbl.setStyleSheet("color: #9ca3af; font-size: 11px;")
+        self.min_size_spin = QSpinBox()
+        self.min_size_spin.setRange(1, 8192)
+        self.min_size_spin.setValue(1)
+        self.min_size_spin.valueChanged.connect(self._on_constraints_ui_changed)
+        max_lbl = QLabel("Max")
+        max_lbl.setStyleSheet("color: #9ca3af; font-size: 11px;")
+        self.max_size_spin = QSpinBox()
+        self.max_size_spin.setRange(0, 16384)
+        self.max_size_spin.setSpecialValueText("Off")
+        self.max_size_spin.setValue(0)
+        self.max_size_spin.valueChanged.connect(self._on_constraints_ui_changed)
+        cons_row2.addWidget(min_lbl)
+        cons_row2.addWidget(self.min_size_spin, stretch=1)
+        cons_row2.addWidget(max_lbl)
+        cons_row2.addWidget(self.max_size_spin, stretch=1)
+        cons_layout.addLayout(cons_row2)
+
+        root.addWidget(cons_box)
+
         seg_header_row = QHBoxLayout()
         seg_header_row.setSpacing(6)
         seg_title = QLabel("SEGMENTS")
@@ -323,14 +440,6 @@ class InspectorWidget(QWidget):
         self.segment_list.currentItemChanged.connect(self._on_current_item_changed)
         root.addWidget(self.segment_list, stretch=1)
 
-        self.hint_label = QLabel(
-            "Draft pieces can be nudged, cut, or reordered. "
-            "Exporting freezes placement permanently."
-        )
-        self.hint_label.setWordWrap(True)
-        self.hint_label.setStyleSheet("color: #6b7280; font-size: 11px;")
-        root.addWidget(self.hint_label)
-
         self._update_enabled_state()
 
     @property
@@ -340,6 +449,18 @@ class InspectorWidget(QWidget):
     @property
     def selected_segment_id(self) -> str | None:
         return self._selected_id
+
+    def set_project_mode(self, mode: str) -> None:
+        self._project_mode = str(mode)
+        self._update_enabled_state()
+
+    def set_roi_active(self, roi: RectI | None) -> None:
+        if roi is not None:
+            self.roi_btn.setText(f"ROI {roi.w}×{roi.h}")
+            self.roi_clear_btn.setVisible(True)
+        else:
+            self.roi_btn.setText("Set ROI")
+            self.roi_clear_btn.setVisible(False)
 
     def row_widgets(self) -> list[SegmentRowWidget]:
         rows: list[SegmentRowWidget] = []
@@ -407,7 +528,7 @@ class InspectorWidget(QWidget):
 
                 item = QListWidgetItem(self.segment_list)
                 item.setData(Qt.ItemDataRole.UserRole, seg.id)
-                item.setSizeHint(QSize(244, 50))
+                item.setSizeHint(QSize(288, 52))
                 self.segment_list.addItem(item)
                 self.segment_list.setItemWidget(item, row_widget)
 
@@ -427,6 +548,14 @@ class InspectorWidget(QWidget):
                 area_px = _segment_area_px(selected_seg)
                 self.area_label.setText(f"Mask area: {area_px:,} px")
                 self.z_value_label.setText(f"Z: {selected_seg.z}")
+
+                self._syncing_opts = True
+                try:
+                    self.feather_check.setChecked(bool(selected_seg.feather.enabled))
+                    self.feather_radius_spin.setValue(int(selected_seg.feather.radius_px))
+                    self.margin_spin.setValue(int(selected_seg.context_margin_px))
+                finally:
+                    self._syncing_opts = False
             else:
                 self.segment_list.setCurrentRow(-1)
                 self._selected_id = None
@@ -441,7 +570,6 @@ class InspectorWidget(QWidget):
         self._update_enabled_state()
 
     def commit_rect(self) -> None:
-        """Validate and commit exact integer spinbox values via controller handler."""
         if not self._document_open or self._is_locked:
             return
         self.x_spin.interpretText()
@@ -485,11 +613,7 @@ class InspectorWidget(QWidget):
         self.w_spin.setEnabled(size_editable)
         self.h_spin.setEnabled(size_editable)
         self.apply_btn.setEnabled(editable)
-
-        if self._selected_id is None:
-            self.apply_btn.setText("Create rect")
-        else:
-            self.apply_btn.setText("Apply")
+        self.apply_btn.setText("Create rect" if self._selected_id is None else "Apply")
 
         has_sel = self._document_open and self._selected_id is not None
         self.kind_badge.setVisible(has_sel)
@@ -499,6 +623,26 @@ class InspectorWidget(QWidget):
         self.duplicate_btn.setVisible(show_lock)
         self.duplicate_btn.setEnabled(show_lock)
 
+        is_partition = self._project_mode == "partition"
+        feather_allowed = has_sel and not is_partition
+        self.feather_check.setEnabled(feather_allowed)
+        self.feather_radius_spin.setEnabled(feather_allowed and self.feather_check.isChecked())
+        if is_partition:
+            self.feather_check.setToolTip("Never independently feather adjacent partition pieces.")
+            self.feather_radius_spin.setToolTip(
+                "Never independently feather adjacent partition pieces."
+            )
+        else:
+            self.feather_check.setToolTip(
+                "Opt-in patch-mode feather kept strictly inside the mask."
+            )
+        self.margin_spin.setEnabled(has_sel and not self._is_locked)
+
+        self.snap_edges_check.setEnabled(self._document_open)
+        self.roi_btn.setEnabled(self._document_open)
+        self.min_size_spin.setEnabled(self._document_open)
+        self.max_size_spin.setEnabled(self._document_open)
+
         can_move_up = (
             has_sel
             and self._segment_count > 1
@@ -507,6 +651,28 @@ class InspectorWidget(QWidget):
         can_move_down = has_sel and self._segment_count > 1 and self._selected_z_index > 0
         self.z_up_btn.setEnabled(can_move_up)
         self.z_down_btn.setEnabled(can_move_down)
+
+    def _on_feather_ui_changed(self) -> None:
+        self._update_enabled_state()
+        if self._syncing_opts or self._selected_id is None or self._project_mode == "partition":
+            return
+        self.feather_changed.emit(
+            self._selected_id,
+            bool(self.feather_check.isChecked()),
+            int(self.feather_radius_spin.value()),
+        )
+
+    def _on_margin_ui_changed(self, value: int) -> None:
+        if self._syncing_opts or self._selected_id is None or self._is_locked:
+            return
+        self.context_margin_changed.emit(self._selected_id, int(value))
+
+    def _on_constraints_ui_changed(self) -> None:
+        self.constraints_changed.emit(
+            bool(self.snap_edges_check.isChecked()),
+            int(self.min_size_spin.value()),
+            int(self.max_size_spin.value()),
+        )
 
     def _emit_z_delta(self, delta: int) -> None:
         if self._selected_id is not None:

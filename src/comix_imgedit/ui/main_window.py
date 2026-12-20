@@ -425,6 +425,7 @@ class MainWindow(QMainWindow):
         self.export_bundle_btn = QPushButton("Export .cxpz")
         self.export_all_btn = QPushButton("Export all")
         self.import_folder_btn = QPushButton("Import folder")
+        self.generate_btn = QPushButton("Generate…")
         self.rebuild_btn = QPushButton("Rebuild")
 
         self.save_project_btn.clicked.connect(self._on_save_project_clicked)
@@ -432,6 +433,7 @@ class MainWindow(QMainWindow):
         self.export_bundle_btn.clicked.connect(self._on_export_bundle_clicked)
         self.export_all_btn.clicked.connect(self._on_export_all_clicked)
         self.import_folder_btn.clicked.connect(self._on_import_folder_clicked)
+        self.generate_btn.clicked.connect(self._on_generate_clicked)
         self.rebuild_btn.clicked.connect(self._on_rebuild_clicked)
 
         for sbtn in (
@@ -440,6 +442,7 @@ class MainWindow(QMainWindow):
             self.export_bundle_btn,
             self.export_all_btn,
             self.import_folder_btn,
+            self.generate_btn,
             self.rebuild_btn,
         ):
             sec_layout.addWidget(sbtn)
@@ -598,6 +601,11 @@ class MainWindow(QMainWindow):
         self.inspector.duplicate_requested.connect(self._on_inspector_duplicate_requested)
         self.inspector.segment_selected.connect(self._on_segment_selected)
         self.inspector.z_order_changed.connect(self._on_inspector_z_order_changed)
+        self.inspector.feather_changed.connect(self._on_inspector_feather_changed)
+        self.inspector.context_margin_changed.connect(self._on_inspector_margin_changed)
+        self.inspector.constraints_changed.connect(self._on_inspector_constraints_changed)
+        self.inspector.roi_toggle_requested.connect(self._on_roi_toggle_requested)
+        self.inspector.roi_clear_requested.connect(self._on_roi_clear_requested)
         insp_layout.addWidget(self.inspector)
         body_row.addWidget(inspector_frame)
 
@@ -1432,7 +1440,84 @@ class MainWindow(QMainWindow):
             thumbs[s.id] = self.controller.extract_segment_current_patch(s.id)
 
         self.viewport.set_segments(segs, self._selected_id, masks=self.controller.masks)
+        self.viewport.set_roi(self.controller.roi)
+        self.inspector.set_project_mode(self.controller.manifest.mode)
+        self.inspector.set_roi_active(self.controller.roi)
         self.inspector.refresh_segments(segs, selected_id=self._selected_id, thumbnails=thumbs)
+
+    def _on_generate_clicked(self) -> None:
+        if not self.controller.is_open or self.controller.manifest is None:
+            return
+        from comix_imgedit.ui.generator_panel import GeneratorDialog
+
+        cw = self.controller.manifest.canvas.width
+        ch = self.controller.manifest.canvas.height
+        dlg = GeneratorDialog(cw, ch, active_roi=self.controller.roi, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        params = dlg.result_params()
+        if not params:
+            return
+        gen_type = str(params.pop("type"))
+        self.apply_generator_params(gen_type, **params)
+
+    def apply_generator_params(self, gen_type: str, **params) -> None:
+        self.dismiss_error()
+        try:
+            segs = self.controller.apply_generator_layout(gen_type, **params)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return
+        self._selected_id = segs[0].id if segs else None
+        if self.controller.composite_raster is not None:
+            self.viewport.set_raster(self.controller.composite_raster, fit=False)
+        self._sync_segments_ui()
+        self._refresh_action_states()
+        self.toast.show_toast(f"Generated {len(segs)} partition piece(s) ({gen_type})")
+
+    def _on_inspector_feather_changed(self, seg_id: str, enabled: bool, radius_px: int) -> None:
+        if not self.controller.is_open:
+            return
+        try:
+            self.controller.set_segment_feather(seg_id, enabled, radius_px)
+        except ComixError as err:
+            self.show_comix_error(err, also_inspector=True)
+            return
+        if self.controller.composite_raster is not None:
+            seg = self.controller.get_segment(seg_id)
+            self.viewport.update_region(seg.export_rect, self.controller.composite_raster)
+
+    def _on_inspector_margin_changed(self, seg_id: str, margin_px: int) -> None:
+        if not self.controller.is_open:
+            return
+        try:
+            self.controller.set_segment_context_margin(seg_id, margin_px)
+        except ComixError as err:
+            self.show_comix_error(err, also_inspector=True)
+            return
+        self._sync_segments_ui()
+
+    def _on_inspector_constraints_changed(
+        self, snap_edges: bool, min_size: int, max_size: int
+    ) -> None:
+        self.viewport.set_constraints(snap_edges=snap_edges, min_size=min_size, max_size=max_size)
+
+    def _on_roi_toggle_requested(self) -> None:
+        if not self.controller.is_open or self._selected_id is None:
+            return
+        seg = self.controller.get_segment(self._selected_id)
+        self.controller.roi = seg.bbox
+        self.viewport.set_roi(seg.bbox)
+        self.inspector.set_roi_active(seg.bbox)
+        self.toast.show_toast(
+            f"ROI set to {seg.bbox.w}×{seg.bbox.h} at ({seg.bbox.x}, {seg.bbox.y})"
+        )
+
+    def _on_roi_clear_requested(self) -> None:
+        self.controller.roi = None
+        self.viewport.set_roi(None)
+        self.inspector.set_roi_active(None)
+        self.toast.show_toast("ROI cleared")
 
     def _refresh_action_states(self) -> None:
         is_open = self.controller.is_open
@@ -1455,6 +1540,7 @@ class MainWindow(QMainWindow):
         self.export_bundle_btn.setEnabled(is_open)
         self.export_all_btn.setEnabled(has_segs)
         self.import_folder_btn.setEnabled(has_segs)
+        self.generate_btn.setEnabled(is_open)
         self.rebuild_btn.setEnabled(has_segs)
 
     def _clear_piece_watchers(self) -> None:
