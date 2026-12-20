@@ -15,7 +15,7 @@ Windows-first, offline desktop app for cutting images into pixel-exact segments 
 
 ## Quick Start
 
-Run the packaged Windows executable (`dist/comix-fix/comix-fix.exe`), or run from source:
+Run the packaged Windows executable (`comix-fix.exe` in the project root), or run from source:
 
 ```powershell
 uv venv .venv --managed-python --python 3.12
@@ -27,7 +27,8 @@ Build the standalone executable, run tests, lint, and benchmarks:
 
 ```powershell
 .venv\Scripts\pyinstaller.exe --noconfirm comix-fix.spec
-dist\comix-fix\comix-fix.exe
+Copy-Item -Force dist\comix-fix.exe .\comix-fix.exe
+.\comix-fix.exe
 
 $env:QT_QPA_PLATFORM = "offscreen"
 .venv\Scripts\python.exe -m pytest -q
@@ -39,7 +40,7 @@ $env:QT_QPA_PLATFORM = "offscreen"
 
 1. **Open** a PNG/JPEG (orientation resolved once into canonical straight-alpha RGBA8).
 2. **Select** a region with `Rect (M)`, `Ellipse (E)`, `Polygon (P)`, `Bézier (B)`, `Freehand (L)`, or exact `X/Y/W/H` values in the right inspector.
-3. **Export piece** (or **Edit in Krita**, auto-detected from `B:\apps\Krita\bin\krita.exe`, standard folders, `PATH`, or `COMIX_KRITA_PATH`) to save a native-size lossless PNG. Placement freezes on export.
+3. **Export piece** (or **Edit in Krita**, auto-detected from `B:\apps\Krita\bin\krita.exe`, standard folders, `PATH`, or `COMIX_KRITA_PATH`) to save a native-size lossless PNG into the output folder (default `B:\Graphics\Krita\comix-edit`). Use **Output folder** to open it in File Explorer or **Set output…** to change the path. Placement freezes on export.
 4. **Edit & Save** in your external editor without changing canvas dimensions, then click **Replace…** (or drop the edited PNG onto the segment / let the Krita watcher open **Replace review** automatically). Inspect A/B (`Tab`), Swipe, or Diff heatmap, then click **Apply**.
 5. **Export image** to write the lossless full-canvas PNG (pixels outside the mask remain bit-identical), or save `.cxproj/` / `.cxpz` bundles for multi-piece batch editing and base-free reconstruction.
 

@@ -104,3 +104,29 @@ def test_segment_row_two_line_layout_no_truncation(qtbot, tmp_path: Path) -> Non
     assert rows[0].row_lock_badge.text() == "Locked"
     assert rows[0].status_chip.text() == "Exported"
     assert win.inspector.width() >= 332
+
+
+def test_output_folder_default_change_and_open(qtbot, tmp_path: Path) -> None:
+    from comix_imgedit.ui.main_window import DEFAULT_OUTPUT_DIR
+
+    assert DEFAULT_OUTPUT_DIR == Path(r"B:\Graphics\Krita\comix-edit")
+
+    custom_dir = tmp_path / "custom_out"
+    win = MainWindow(
+        engine=Engine(), codec=Codec(), store=ProjectStore(), output_dir=custom_dir
+    )
+    qtbot.addWidget(win)
+
+    opened: list[Path] = []
+    win._open_folder_fn = lambda p: opened.append(Path(p))
+    assert win.output_dir == custom_dir
+
+    win.output_folder_btn.click()
+    assert custom_dir.is_dir()
+    assert opened == [custom_dir]
+
+    new_dir = tmp_path / "changed_out"
+    win.set_output_dir(new_dir, persist=False)
+    assert win.output_dir == new_dir
+    assert str(new_dir) in win.output_folder_btn.toolTip()
+    assert str(new_dir) in win.change_output_btn.toolTip()

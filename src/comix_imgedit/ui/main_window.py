@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, QTimer, QUrl, Signal
 from PySide6.QtGui import (
+    QDesktopServices,
     QDragEnterEvent,
     QDropEvent,
     QKeySequence,
@@ -50,6 +51,12 @@ from comix_imgedit.ui.dialogs import BatchSummaryDialog, ReconstructionDialog
 from comix_imgedit.ui.inspector import InspectorWidget
 from comix_imgedit.ui.replace_review import ReplaceReviewDialog
 from comix_imgedit.ui.viewport import SUPPORTED_DROP_EXTS, ViewportTool, ViewportWidget
+
+DEFAULT_OUTPUT_DIR = Path(r"B:\Graphics\Krita\comix-edit")
+_SETTINGS_ORG = "ComixFix"
+_SETTINGS_APP = "ComixImgEdit"
+_SETTINGS_KEY_OUTPUT_DIR = "output_dir"
+
 
 ERROR_ACTION_HINTS: dict[ErrorCode, str] = {
     ErrorCode.E_SIZE_MISMATCH: (
@@ -330,6 +337,7 @@ class MainWindow(QMainWindow):
         engine: EngineProtocol | None = None,
         codec: CodecProtocol | None = None,
         store: ProjectStoreProtocol | None = None,
+        output_dir: Path | str | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -337,6 +345,16 @@ class MainWindow(QMainWindow):
             self.controller = controller
         else:
             self.controller = DocumentController(engine=engine, codec=codec, store=store)
+
+        self._settings = QSettings(_SETTINGS_ORG, _SETTINGS_APP)
+        if output_dir is not None:
+            self._output_dir = Path(output_dir)
+        else:
+            saved_out = self._settings.value(_SETTINGS_KEY_OUTPUT_DIR, "")
+            self._output_dir = Path(str(saved_out)) if saved_out else DEFAULT_OUTPUT_DIR
+        self._open_folder_fn = lambda folder: QDesktopServices.openUrl(
+            QUrl.fromLocalFile(str(folder))
+        )
 
         self.setWindowTitle("Comix ImgEdit")
         self.resize(1280, 800)
@@ -448,6 +466,17 @@ class MainWindow(QMainWindow):
             sec_layout.addWidget(sbtn)
 
         sec_layout.addStretch(1)
+
+        self.output_folder_btn = QPushButton("Output folder")
+        self.output_folder_btn.setObjectName("outputFolderBtn")
+        self.output_folder_btn.clicked.connect(self._on_open_output_folder_clicked)
+        self.change_output_btn = QPushButton("Set output…")
+        self.change_output_btn.setObjectName("changeOutputBtn")
+        self.change_output_btn.clicked.connect(self._on_change_output_folder_clicked)
+        sec_layout.addWidget(self.output_folder_btn)
+        sec_layout.addWidget(self.change_output_btn)
+        self._refresh_output_folder_tooltips()
+
         root_col.addWidget(sec_bar)
 
         # Inline error banner + toast
@@ -1221,10 +1250,59 @@ class MainWindow(QMainWindow):
                 return
         self.open_image_path(file_path)
 
+    @property
+    def output_dir(self) -> Path:
+        return self._output_dir
+
+    def set_output_dir(self, folder: Path | str, *, persist: bool = True) -> Path:
+        target = Path(folder)
+        self._output_dir = target
+        if persist:
+            self._settings.setValue(_SETTINGS_KEY_OUTPUT_DIR, str(target))
+        self._refresh_output_folder_tooltips()
+        return target
+
+    def ensure_output_dir(self) -> Path:
+        try:
+            self._output_dir.mkdir(parents=True, exist_ok=True)
+            return self._output_dir
+        except OSError:
+            fallback = Path.home() / "Pictures" / "comix-edit"
+            fallback.mkdir(parents=True, exist_ok=True)
+            return fallback
+
+    def open_output_folder(self) -> Path:
+        folder = self.ensure_output_dir()
+        self._open_folder_fn(folder)
+        self.toast.show_toast(f"Opened output folder: {folder}")
+        return folder
+
+    def _refresh_output_folder_tooltips(self) -> None:
+        self.output_folder_btn.setToolTip(f"Open output folder in Explorer:\n{self._output_dir}")
+        self.change_output_btn.setToolTip(
+            f"Change default output folder (current: {self._output_dir})"
+        )
+
+    def _on_open_output_folder_clicked(self) -> None:
+        self.open_output_folder()
+
+    def _on_change_output_folder_clicked(self) -> None:
+        start_dir = (
+            str(self._output_dir)
+            if self._output_dir.exists()
+            else str(self._output_dir.parent)
+        )
+        chosen = QFileDialog.getExistingDirectory(self, "Choose Output Folder", start_dir)
+        if chosen:
+            new_dir = self.set_output_dir(chosen, persist=True)
+            self.toast.show_toast(f"Output folder set to {new_dir}")
+
     def _on_save_project_clicked(self) -> None:
         if not self.controller.is_open:
             return
-        chosen = QFileDialog.getExistingDirectory(self, "Save Project Folder (.cxproj)")
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Save Project Folder (.cxproj)", str(self.ensure_output_dir())
+        )
         if chosen:
             target = Path(chosen)
             if not target.name.endswith(".cxproj"):
@@ -1232,17 +1310,20 @@ class MainWindow(QMainWindow):
             self.save_project_to(target)
 
     def _on_open_project_clicked(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(self, "Open Project Folder (.cxproj)")
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Open Project Folder (.cxproj)", str(self._output_dir)
+        )
         if chosen:
             self.open_project_path(chosen)
 
     def _on_export_bundle_clicked(self) -> None:
         if not self.controller.is_open:
             return
+        default_bundle = str(self.ensure_output_dir() / "project.cxpz")
         file_path, _ = QFileDialog.getSaveFileName(
             self,
             "Export Project Bundle (.cxpz)",
-            "project.cxpz",
+            default_bundle,
             "Comix Bundle (*.cxpz)",
         )
         if file_path:
@@ -1251,14 +1332,18 @@ class MainWindow(QMainWindow):
     def _on_export_all_clicked(self) -> None:
         if not self.controller.is_open:
             return
-        chosen = QFileDialog.getExistingDirectory(self, "Export All Pieces to Folder")
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Export All Pieces to Folder", str(self.ensure_output_dir())
+        )
         if chosen:
             self.export_all_to(chosen)
 
     def _on_import_folder_clicked(self) -> None:
         if not self.controller.is_open:
             return
-        chosen = QFileDialog.getExistingDirectory(self, "Import Edited Pieces from Folder")
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Import Edited Pieces from Folder", str(self._output_dir)
+        )
         if chosen:
             self.import_batch_folder(chosen, modal=True)
 
@@ -1270,11 +1355,11 @@ class MainWindow(QMainWindow):
     def _on_export_piece_clicked(self) -> None:
         if not self._selected_id:
             return
-        default_name = f"{self._selected_id}.png"
+        default_path = str(self.ensure_output_dir() / f"{self._selected_id}.png")
         file_path, _ = QFileDialog.getSaveFileName(
             self,
             f"Export Piece {self._selected_id}",
-            default_name,
+            default_path,
             "PNG Image (*.png)",
         )
         if file_path:
@@ -1286,11 +1371,12 @@ class MainWindow(QMainWindow):
         krita_exe = detect_krita_path()
         if krita_exe is None:
             self.show_error(
-                "Krita was not found in Program Files, AppData, or PATH. "
+                "Krita was not found in B:\\apps\\Krita, Program Files, AppData, or PATH. "
                 "Install Krita or use 'Export piece' and 'Replace…' with your editor."
             )
             return
-        piece_path = self.export_piece_to(out_path=None, seg_id=self._selected_id)
+        target_piece = self.ensure_output_dir() / f"{self._selected_id}.png"
+        piece_path = self.export_piece_to(out_path=target_piece, seg_id=self._selected_id)
         if piece_path is None:
             return
         seg_id = self._selected_id
@@ -1328,7 +1414,7 @@ class MainWindow(QMainWindow):
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             f"Replace Piece {self._selected_id}",
-            "",
+            str(self._output_dir),
             "PNG Image (*.png)",
         )
         if file_path:
@@ -1337,10 +1423,18 @@ class MainWindow(QMainWindow):
     def _on_export_image_clicked(self) -> None:
         if not self.controller.is_open:
             return
+        stem = "exported"
+        if (
+            self.controller.manifest is not None
+            and self.controller.manifest.base is not None
+            and self.controller.manifest.base.source_filename
+        ):
+            stem = f"{Path(self.controller.manifest.base.source_filename).stem}_edited"
+        default_out = str(self.ensure_output_dir() / f"{stem}.png")
         file_path, _ = QFileDialog.getSaveFileName(
             self,
             "Export Composite Image",
-            "exported.png",
+            default_out,
             "PNG Image (*.png)",
         )
         if file_path:

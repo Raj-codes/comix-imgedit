@@ -16,6 +16,7 @@ htmlcov/
 # Build / Packaging
 build/
 dist/
+/comix-fix.exe
 *.spec.bak
 
 # Local read-only test images (A2: never commit or show in README)

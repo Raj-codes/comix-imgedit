@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller one-folder spec for comix-fix (Windows offline desktop app)."""
+"""PyInstaller single-file spec for comix-fix.exe (Windows offline desktop app)."""
 
 from pathlib import Path
 
@@ -61,23 +61,15 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
+    a.binaries,
+    a.datas,
     [],
-    exclude_binaries=True,
     name="comix-fix",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
+    runtime_tmpdir=None,
     console=False,
     icon=str(ROOT / "assets" / "comix-fix.ico"),
-)
-
-coll = COLLECT(
-    exe,
-    a.binaries,
-    a.datas,
-    strip=False,
-    upx=False,
-    upx_exclude=[],
-    name="comix-fix",
 )
