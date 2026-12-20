@@ -18,6 +18,7 @@
 | D6 | External editor equality | Strict 4-channel equality internally; transparent-normalized equality only for external-editor round trips (Krita may discard RGB under `alpha == 0`). | Mode is always reported explicitly. |
 | D7 | Default Git branch | `main` (`git init -b main`, overriding local `master` default). | Matches brief conventions. |
 | D8 | Standalone Python runtime | `uv`-managed CPython 3.12.16 (`--managed-python`) instead of Anaconda base. | Anaconda's `msvcp140.dll` (`14.44.35208.0`) collided with PySide6 6.12.1 (`14.44.35211.0`, `WinError 127`). Standalone Python also keeps PyInstaller clean and runs inside the sandbox. |
+| D9 | Packaged executable (`comix-fix`) | `comix-fix.spec` builds `dist/comix-fix/comix-fix.exe` (`console=False`) and filters out Conda/PATH `icu*.dll` binaries from `a.binaries`. | PyInstaller otherwise pulled Anaconda's `icuuc.dll`/`icudt73.dll` from `PATH`, shadowing Windows's native `System32\icuuc.dll` required by Qt 6.12 (`WinError 127`). Filtering them fixes real Windows GUI startup and saves ~35 MB. |
 
 ## Known Limitations
 - MVP assigns ICC profiles rather than converting between color spaces; non-sRGB sources display accurately only in color-managed viewers.

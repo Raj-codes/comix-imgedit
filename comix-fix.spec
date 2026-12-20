@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller one-folder spec for Comix ImgEdit (Windows offline prototype)."""
+"""PyInstaller one-folder spec for comix-fix (Windows offline desktop app)."""
 
 from pathlib import Path
 
@@ -31,9 +31,22 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["pytest", "hypothesis", "ruff", "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets"],
+    excludes=[
+        "pytest",
+        "hypothesis",
+        "ruff",
+        "PySide6.QtWebEngineCore",
+        "PySide6.QtWebEngineWidgets",
+    ],
     noarchive=False,
 )
+
+# Exclude Conda/PATH ICU DLLs so Windows resolves native System32\icuuc.dll (Qt 6.12 requirement)
+a.binaries = [
+    b
+    for b in a.binaries
+    if not Path(b[0]).name.lower().startswith(("icuuc", "icudt", "icuin"))
+]
 
 pyz = PYZ(a.pure)
 
@@ -42,7 +55,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="comix_imgedit",
+    name="comix-fix",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -57,5 +70,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="comix_imgedit",
+    name="comix-fix",
 )

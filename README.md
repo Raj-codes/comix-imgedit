@@ -25,7 +25,8 @@ $env:QT_QPA_PLATFORM = "offscreen"
 .venv\Scripts\python.exe -m pytest -q
 .venv\Scripts\ruff.exe check .
 .venv\Scripts\python.exe scripts/bench.py --strict
-.venv\Scripts\pyinstaller.exe --noconfirm comix_imgedit.spec
+.venv\Scripts\pyinstaller.exe --noconfirm comix-fix.spec
+dist\comix-fix\comix-fix.exe
 ```
 
 ## Workflow

@@ -27,6 +27,7 @@ dev = [
 
 [project.scripts]
 comix-imgedit = "comix_imgedit.__main__:main"
+comix-fix = "comix_imgedit.__main__:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

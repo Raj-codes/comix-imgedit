@@ -10,7 +10,7 @@
 - **Phase 3 (`v0.3.0`):**
   - `core/prng.py` (`SplitMix64`), `core/generators.py` (Grid A4 remainder, Tile A5 partial/merge, seeded BSP, seeded cubic Bézier Jigsaw), opt-in patch feather (premultiplied float32 strictly inside binary mask, disabled in partition mode), opt-in context margin (`export_rect` clamped to canvas).
   - `ui/generator_panel.py` (`GeneratorDialog`), edge snapping, ROI overlay, min/max size constraints, two-line segment cards (zero truncation).
-  - `scripts/bench.py`, `scripts/make_screenshots.py` (5 PNGs, all `<= 300 KB`), `tests/acceptance/golden_hashes.json`, `comix_imgedit.spec`.
+  - `scripts/bench.py`, `scripts/make_screenshots.py` (5 PNGs, all `<= 300 KB`), `tests/acceptance/golden_hashes.json`, `comix-fix.spec` (`dist/comix-fix/comix-fix.exe`, verified in real Windows GUI mode via `--check` and `--self-test` after filtering Conda `icu*.dll` from PyInstaller binaries).
   - **Tests:** `181 passed, 1 skipped` (`AT-16` Krita CLI honestly skipped — Krita not installed per A3). `ruff check .`: clean.
 
 ## §6.3 Performance Benchmarks (`scripts/bench.py --strict`)
