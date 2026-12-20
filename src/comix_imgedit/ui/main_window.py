@@ -1,0 +1,1070 @@
+"""Main application window with 3-region neutral dark theme layout and async export."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import numpy as np
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtGui import (
+    QDragEnterEvent,
+    QDropEvent,
+    QKeySequence,
+    QShortcut,
+)
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QStackedWidget,
+    QStatusBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from comix_imgedit.app.document import DocumentController
+from comix_imgedit.app.krita import PieceFileWatcher, detect_krita_path, launch_krita
+from comix_imgedit.contracts import (
+    CanonicalRaster,
+    CodecProtocol,
+    ComixError,
+    EngineProtocol,
+    ErrorCode,
+    ProjectStoreProtocol,
+    RectI,
+    SegmentRecord,
+    SegmentState,
+)
+from comix_imgedit.ui.inspector import InspectorWidget
+from comix_imgedit.ui.replace_review import ReplaceReviewDialog
+from comix_imgedit.ui.viewport import SUPPORTED_DROP_EXTS, ViewportTool, ViewportWidget
+
+ERROR_ACTION_HINTS: dict[ErrorCode, str] = {
+    ErrorCode.E_SIZE_MISMATCH: (
+        "Nothing was applied. Your editor may have cropped or resized the canvas "
+        "(Krita: Image -> Canvas Size)."
+    ),
+    ErrorCode.E_PROJECT_MISMATCH: (
+        "Nothing was applied. Select the PNG exported for this segment or export a fresh piece."
+    ),
+    ErrorCode.E_UNKNOWN_ID: "Select an existing segment in the right inspector first.",
+    ErrorCode.E_CORRUPT_FILE: "Verify the file finished saving and is an intact PNG or JPEG.",
+    ErrorCode.E_BIT_DEPTH: "Save as 8-bit RGBA PNG in your editor to preserve exact values.",
+    ErrorCode.E_INVALID_GEOMETRY: (
+        "Enter positive integer X, Y, W, H coordinates completely inside the canvas bounds."
+    ),
+}
+
+DARK_STYLESHEET = """
+QMainWindow, QWidget#centralRoot {
+    background: #181a1e;
+    color: #e5e7eb;
+}
+QFrame#topToolbar {
+    background: #202228;
+    border-bottom: 1px solid #2e323b;
+}
+QFrame#leftToolRail {
+    background: #1d1f24;
+    border-right: 1px solid #2e323b;
+}
+QFrame#rightInspectorPane {
+    background: #1d1f24;
+    border-left: 1px solid #2e323b;
+}
+QPushButton {
+    background: #292c34;
+    color: #e5e7eb;
+    border: 1px solid #383c47;
+    border-radius: 5px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton:hover:enabled {
+    background: #333742;
+    border-color: #484d5c;
+}
+QPushButton:disabled {
+    background: #212329;
+    color: #636875;
+    border-color: #2b2e36;
+}
+QPushButton:checked {
+    background: #2563eb;
+    color: #ffffff;
+    border-color: #3b82f6;
+}
+QPushButton#primaryOpenBtn {
+    background: #2563eb;
+    color: #ffffff;
+    border: 1px solid #3b82f6;
+    border-radius: 6px;
+    padding: 10px 24px;
+    font-size: 14px;
+    font-weight: 600;
+}
+QPushButton#primaryOpenBtn:hover {
+    background: #1d4ed8;
+}
+QSpinBox {
+    background: #17191d;
+    color: #f3f4f6;
+    border: 1px solid #343842;
+    border-radius: 4px;
+    padding: 4px 6px;
+    font-size: 12px;
+}
+QSpinBox:focus {
+    border-color: #3b82f6;
+}
+QSpinBox:disabled {
+    background: #1d1f24;
+    color: #6b7280;
+}
+QListWidget {
+    background: #16181c;
+    border: 1px solid #2d3039;
+    border-radius: 5px;
+    outline: none;
+}
+QListWidget::item {
+    border-radius: 4px;
+}
+QListWidget::item:selected {
+    background: #243047;
+    border: 1px solid #3b82f6;
+}
+QStatusBar {
+    background: #1d1f24;
+    color: #b8bcc6;
+    border-top: 1px solid #2e323b;
+    font-size: 11px;
+}
+QStatusBar QLabel {
+    color: #b8bcc6;
+    font-size: 11px;
+}
+"""
+
+
+class ErrorBannerWidget(QFrame):
+    """Inline dismissible error banner displaying error code, cause, and actionable fix."""
+
+    dismissed = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("errorBanner")
+        self.setStyleSheet(
+            "QFrame#errorBanner { background: #361518; border-bottom: 1px solid #7f1d1d; }"
+        )
+        self.error_code: ErrorCode | None = None
+        self.message_text: str = ""
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 8, 14, 8)
+        layout.setSpacing(10)
+
+        self.code_badge = QLabel("ERROR")
+        self.code_badge.setStyleSheet(
+            "background: #7f1d1d; color: #fecaca; border-radius: 4px; "
+            "padding: 2px 7px; font-size: 11px; font-weight: 700;"
+        )
+        layout.addWidget(self.code_badge)
+
+        self.msg_label = QLabel("")
+        self.msg_label.setWordWrap(True)
+        self.msg_label.setStyleSheet("color: #fecaca; font-size: 12px;")
+        layout.addWidget(self.msg_label, stretch=1)
+
+        self.dismiss_btn = QPushButton("Dismiss")
+        self.dismiss_btn.setStyleSheet(
+            "QPushButton { background: #4c1d22; color: #fecaca; border: 1px solid #991b1b; "
+            "border-radius: 4px; padding: 3px 10px; font-size: 11px; }"
+            "QPushButton:hover { background: #632329; }"
+        )
+        self.dismiss_btn.clicked.connect(self.dismiss)
+        layout.addWidget(self.dismiss_btn)
+
+        self.setVisible(False)
+
+    def text(self) -> str:
+        return self.message_text
+
+    def show_error(self, message: str, code: ErrorCode | None = None) -> None:
+        self.error_code = code
+        self.message_text = message
+        self.code_badge.setText(code.value if code is not None else "ERROR")
+        self.msg_label.setText(message)
+        self.setVisible(True)
+
+    def dismiss(self) -> None:
+        self.error_code = None
+        self.message_text = ""
+        self.msg_label.clear()
+        self.setVisible(False)
+        self.dismissed.emit()
+
+
+class ToastWidget(QFrame):
+    """Non-blocking inline status toast for completed operations."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("toastBanner")
+        self.setStyleSheet(
+            "QFrame#toastBanner { background: #122b23; border-bottom: 1px solid #065f46; }"
+        )
+        self.message_text: str = ""
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 6, 14, 6)
+        layout.setSpacing(8)
+
+        self.msg_label = QLabel("")
+        self.msg_label.setStyleSheet("color: #a7f3d0; font-size: 12px; font-weight: 500;")
+        layout.addWidget(self.msg_label, stretch=1)
+
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.hide_toast)
+
+        self.setVisible(False)
+
+    def text(self) -> str:
+        return self.message_text
+
+    def show_toast(self, message: str, duration_ms: int = 3000) -> None:
+        self.message_text = message
+        self.msg_label.setText(message)
+        self.setVisible(True)
+        if duration_ms > 0:
+            self._timer.start(duration_ms)
+
+    def hide_toast(self) -> None:
+        self._timer.stop()
+        self.setVisible(False)
+
+
+class _PngExportSignals(QObject):
+    completed = Signal(str)
+    failed = Signal(object)
+
+
+class _AsyncPngExportTask(QRunnable):
+    """Background worker encoding composite RGBA8 PNG off the Qt UI thread."""
+
+    def __init__(
+        self,
+        *,
+        codec: CodecProtocol,
+        raster: np.ndarray,
+        out_path: Path,
+        icc_profile: bytes | None,
+    ) -> None:
+        super().__init__()
+        self.codec = codec
+        self.raster = raster
+        self.out_path = out_path
+        self.icc_profile = icc_profile
+        self.signals = _PngExportSignals()
+
+    def run(self) -> None:
+        try:
+            self.codec.save_png(
+                self.raster,
+                self.out_path,
+                icc_profile=self.icc_profile,
+            )
+            self.signals.completed.emit(str(self.out_path))
+        except Exception as exc:
+            self.signals.failed.emit(exc)
+
+
+class MainWindow(QMainWindow):
+    """Phase 1 Comix ImgEdit desktop window."""
+
+    export_completed = Signal(str)
+
+    def __init__(
+        self,
+        controller: DocumentController | None = None,
+        *,
+        engine: EngineProtocol | None = None,
+        codec: CodecProtocol | None = None,
+        store: ProjectStoreProtocol | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        if controller is not None:
+            self.controller = controller
+        else:
+            self.controller = DocumentController(engine=engine, codec=codec, store=store)
+
+        self.setWindowTitle("Comix ImgEdit")
+        self.resize(1240, 780)
+        self.setAcceptDrops(True)
+        self.setStyleSheet(DARK_STYLESHEET)
+
+        self._selected_id: str | None = None
+        self._thread_pool = QThreadPool(self)
+        self._export_in_flight = False
+        self._active_export_tasks: list[_AsyncPngExportTask] = []
+        self._piece_watchers: dict[str, PieceFileWatcher] = {}
+        self.last_replace_dialog: ReplaceReviewDialog | None = None
+
+        self._build_ui()
+        self._build_shortcuts()
+        self._refresh_action_states()
+
+    @property
+    def selected_segment_id(self) -> str | None:
+        return self._selected_id
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        central.setObjectName("centralRoot")
+        root_col = QVBoxLayout(central)
+        root_col.setContentsMargins(0, 0, 0, 0)
+        root_col.setSpacing(0)
+
+        # 1. Top workflow bar
+        top_bar = QFrame()
+        top_bar.setObjectName("topToolbar")
+        top_layout = QHBoxLayout(top_bar)
+        top_layout.setContentsMargins(12, 8, 12, 8)
+        top_layout.setSpacing(8)
+
+        self.open_btn = QPushButton("Open")
+        self.export_piece_btn = QPushButton("Export piece")
+        self.krita_btn = QPushButton("Edit in Krita")
+        self.replace_btn = QPushButton("Replace…")
+        self.export_image_btn = QPushButton("Export image")
+
+        self.open_btn.clicked.connect(self._on_open_clicked)
+        self.export_piece_btn.clicked.connect(self._on_export_piece_clicked)
+        self.krita_btn.clicked.connect(self._on_edit_in_krita_clicked)
+        self.replace_btn.clicked.connect(self._on_replace_clicked)
+        self.export_image_btn.clicked.connect(self._on_export_image_clicked)
+
+        for btn in (
+            self.open_btn,
+            self.export_piece_btn,
+            self.krita_btn,
+            self.replace_btn,
+            self.export_image_btn,
+        ):
+            top_layout.addWidget(btn)
+
+        top_layout.addStretch(1)
+
+        self.undo_btn = QPushButton("Undo")
+        self.redo_btn = QPushButton("Redo")
+        self.undo_btn.clicked.connect(self.perform_undo)
+        self.redo_btn.clicked.connect(self.perform_redo)
+        top_layout.addWidget(self.undo_btn)
+        top_layout.addWidget(self.redo_btn)
+
+        root_col.addWidget(top_bar)
+
+        # Inline error banner + toast
+        self.error_banner = ErrorBannerWidget()
+        self.error_banner.dismissed.connect(self.inspector_clear_error_safe)
+        root_col.addWidget(self.error_banner)
+
+        self.toast = ToastWidget()
+        root_col.addWidget(self.toast)
+
+        # 2. Main 3-region body
+        body_row = QHBoxLayout()
+        body_row.setContentsMargins(0, 0, 0, 0)
+        body_row.setSpacing(0)
+
+        # Left tool rail
+        rail = QFrame()
+        rail.setObjectName("leftToolRail")
+        rail.setFixedWidth(96)
+        rail_layout = QVBoxLayout(rail)
+        rail_layout.setContentsMargins(8, 12, 8, 12)
+        rail_layout.setSpacing(6)
+
+        tools_hdr = QLabel("TOOLS")
+        tools_hdr.setStyleSheet(
+            "color: #9ca3af; font-size: 10px; font-weight: 700; letter-spacing: 0.6px;"
+        )
+        rail_layout.addWidget(tools_hdr)
+
+        self.tool_group = QButtonGroup(self)
+        self.tool_group.setExclusive(True)
+
+        self.select_tool_btn = QPushButton("Select (V)")
+        self.select_tool_btn.setCheckable(True)
+        self.rect_tool_btn = QPushButton("Rect (M)")
+        self.rect_tool_btn.setCheckable(True)
+        self.rect_tool_btn.setChecked(True)
+        self.pan_tool_btn = QPushButton("Pan")
+        self.pan_tool_btn.setCheckable(True)
+
+        self.tool_group.addButton(self.select_tool_btn)
+        self.tool_group.addButton(self.rect_tool_btn)
+        self.tool_group.addButton(self.pan_tool_btn)
+
+        self.select_tool_btn.clicked.connect(lambda: self.set_active_tool(ViewportTool.SELECT))
+        self.rect_tool_btn.clicked.connect(lambda: self.set_active_tool(ViewportTool.RECT))
+        self.pan_tool_btn.clicked.connect(lambda: self.set_active_tool(ViewportTool.PAN))
+
+        rail_layout.addWidget(self.select_tool_btn)
+        rail_layout.addWidget(self.rect_tool_btn)
+        rail_layout.addWidget(self.pan_tool_btn)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setStyleSheet("color: #2e323b;")
+        rail_layout.addWidget(sep)
+
+        self.phase2_stub_buttons: dict[str, QPushButton] = {}
+        for stub_name in ("Ellipse", "Polygon", "Bezier", "Freehand", "Cut"):
+            s_btn = QPushButton(stub_name)
+            s_btn.setEnabled(False)
+            s_btn.setToolTip(f"{stub_name} tool — planned for Phase 2")
+            rail_layout.addWidget(s_btn)
+            self.phase2_stub_buttons[stub_name.lower()] = s_btn
+
+        rail_layout.addStretch(1)
+        body_row.addWidget(rail)
+
+        # Center stack: Empty state (0) or ViewportWidget (1)
+        self.center_stack = QStackedWidget()
+
+        self.empty_state_widget = QWidget()
+        empty_outer = QVBoxLayout(self.empty_state_widget)
+        empty_outer.setContentsMargins(40, 40, 40, 40)
+        empty_outer.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        drop_card = QFrame()
+        drop_card.setObjectName("emptyDropCard")
+        drop_card.setFixedSize(460, 260)
+        drop_card.setStyleSheet(
+            "QFrame#emptyDropCard { background: #1e2026; border: 2px dashed #383d48; "
+            "border-radius: 10px; }"
+        )
+        card_col = QVBoxLayout(drop_card)
+        card_col.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        card_col.setSpacing(12)
+
+        title_lbl = QLabel("Comix ImgEdit")
+        title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title_lbl.setStyleSheet("color: #f3f4f6; font-size: 22px; font-weight: 700;")
+
+        sub_lbl = QLabel("Drop a PNG or JPEG image here, or open a file to begin.")
+        sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sub_lbl.setStyleSheet("color: #9ca3af; font-size: 13px;")
+
+        self.empty_open_btn = QPushButton("Open image")
+        self.empty_open_btn.setObjectName("primaryOpenBtn")
+        self.empty_open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.empty_open_btn.clicked.connect(self._on_open_clicked)
+
+        card_col.addWidget(title_lbl)
+        card_col.addWidget(sub_lbl)
+        card_col.addWidget(self.empty_open_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+        empty_outer.addWidget(drop_card)
+
+        self.viewport = ViewportWidget()
+        self.viewport.cursor_info.connect(self._on_viewport_cursor_info)
+        self.viewport.zoom_changed.connect(self._on_viewport_zoom_changed)
+        self.viewport.rect_drawn.connect(self._on_viewport_rect_drawn)
+        self.viewport.rect_modified.connect(self._on_viewport_rect_modified)
+        self.viewport.segment_selected.connect(self._on_segment_selected)
+        self.viewport.file_dropped.connect(self.handle_dropped_file)
+
+        self.center_stack.addWidget(self.empty_state_widget)
+        self.center_stack.addWidget(self.viewport)
+        self.center_stack.setCurrentIndex(0)
+        body_row.addWidget(self.center_stack, stretch=1)
+
+        # Right inspector
+        inspector_frame = QFrame()
+        inspector_frame.setObjectName("rightInspectorPane")
+        insp_layout = QVBoxLayout(inspector_frame)
+        insp_layout.setContentsMargins(0, 0, 0, 0)
+        self.inspector = InspectorWidget()
+        self.inspector.rect_committed.connect(self._on_inspector_rect_committed)
+        self.inspector.duplicate_requested.connect(self._on_inspector_duplicate_requested)
+        self.inspector.segment_selected.connect(self._on_segment_selected)
+        insp_layout.addWidget(self.inspector)
+        body_row.addWidget(inspector_frame)
+
+        root_col.addLayout(body_row, stretch=1)
+        self.setCentralWidget(central)
+
+        # 3. Status bar
+        status = QStatusBar(self)
+        status.setSizeGripEnabled(False)
+        self.cursor_label = QLabel("Cursor: (—, —)")
+        self.rgba_label = QLabel("RGBA: (—, —, —, —)")
+        self.zoom_label = QLabel("Zoom: 100%")
+        self.canvas_size_label = QLabel("Canvas: —")
+        self.format_label = QLabel("RGBA8 / sRGB")
+        self.progress_label = QLabel("")
+        self.progress_label.setStyleSheet("color: #60a5fa; font-weight: 600;")
+
+        for lbl in (
+            self.cursor_label,
+            self.rgba_label,
+            self.zoom_label,
+            self.canvas_size_label,
+            self.format_label,
+        ):
+            lbl.setStyleSheet("padding: 0 8px;")
+            status.addWidget(lbl)
+        status.addPermanentWidget(self.progress_label)
+        self.setStatusBar(status)
+
+    def _build_shortcuts(self) -> None:
+        QShortcut(QKeySequence.StandardKey.Undo, self, activated=self.perform_undo)
+        QShortcut(QKeySequence.StandardKey.Redo, self, activated=self.perform_redo)
+        QShortcut(QKeySequence("Ctrl+Y"), self, activated=self.perform_redo)
+        QShortcut(
+            QKeySequence("V"),
+            self,
+            activated=lambda: self.set_active_tool(ViewportTool.SELECT),
+        )
+        QShortcut(
+            QKeySequence("M"),
+            self,
+            activated=lambda: self.set_active_tool(ViewportTool.RECT),
+        )
+
+    def inspector_clear_error_safe(self) -> None:
+        if hasattr(self, "inspector"):
+            self.inspector.clear_inline_error()
+
+    def set_active_tool(self, tool: ViewportTool | str) -> None:
+        t = ViewportTool(tool)
+        self.viewport.set_tool(t)
+        self.select_tool_btn.setChecked(t == ViewportTool.SELECT)
+        self.rect_tool_btn.setChecked(t == ViewportTool.RECT)
+        self.pan_tool_btn.setChecked(t == ViewportTool.PAN)
+
+    def show_error(self, message: str, code: ErrorCode | None = None) -> None:
+        full_msg = message
+        if code is not None and code in ERROR_ACTION_HINTS:
+            hint = ERROR_ACTION_HINTS[code]
+            if "Nothing was applied" not in full_msg and hint not in full_msg:
+                full_msg = f"{full_msg} {hint}"
+        self.error_banner.show_error(full_msg, code=code)
+
+    def show_comix_error(self, err: ComixError, *, also_inspector: bool = False) -> None:
+        self.show_error(err.message, code=err.code)
+        if also_inspector:
+            self.inspector.show_inline_error(err.message)
+
+    def dismiss_error(self) -> None:
+        self.error_banner.dismiss()
+        self.inspector.clear_inline_error()
+
+    # --- Testable & programmatic workflow helpers ---
+
+    def open_image_path(
+        self,
+        path: Path | str,
+        *,
+        project_dir: Path | None = None,
+        confirm_16bit_downconvert: bool = False,
+    ) -> bool:
+        self.dismiss_error()
+        self._clear_piece_watchers()
+        src = Path(path)
+        try:
+            manifest = self.controller.open_image(
+                src,
+                project_dir=project_dir,
+                confirm_16bit_downconvert=confirm_16bit_downconvert,
+            )
+        except ComixError as err:
+            if err.code == ErrorCode.E_BIT_DEPTH and not confirm_16bit_downconvert:
+                self.show_comix_error(err)
+                return False
+            self.show_comix_error(err)
+            return False
+
+        assert self.controller.composite_raster is not None
+        assert self.controller.base_raster is not None
+
+        self._selected_id = None
+        self.center_stack.setCurrentWidget(self.viewport)
+        self.viewport.set_raster(self.controller.composite_raster, fit=True)
+        self.inspector.set_document_open(True)
+        self._sync_segments_ui()
+
+        cw, ch = manifest.canvas.width, manifest.canvas.height
+        self.canvas_size_label.setText(f"Canvas: {cw}×{ch}")
+        has_icc = self.controller.base_raster.icc_profile is not None
+        self.format_label.setText(
+            "RGBA8 / sRGB · ICC embedded" if has_icc else "RGBA8 / sRGB"
+        )
+        self.setWindowTitle(f"Comix ImgEdit — {src.name}")
+
+        notices = self.controller.base_raster.notices
+        if notices:
+            self.toast.show_toast(f"Opened {src.name} ({notices[0]})")
+        else:
+            self.toast.show_toast(f"Opened {src.name} ({cw}×{ch} px)")
+        self._refresh_action_states()
+        return True
+
+    def add_rect_segment(self, rect: RectI, name: str | None = None) -> SegmentRecord | None:
+        self.dismiss_error()
+        try:
+            seg = self.controller.add_rect_segment(rect, name=name)
+        except ComixError as err:
+            self.show_comix_error(err, also_inspector=True)
+            return None
+        self._selected_id = seg.id
+        self._sync_segments_ui()
+        self._refresh_action_states()
+        return seg
+
+    def select_segment(self, seg_id: str | None) -> None:
+        if not seg_id:
+            self._selected_id = None
+        elif self.controller.is_open and self.controller.manifest is not None:
+            found = self.controller.manifest.get_segment(seg_id)
+            self._selected_id = found.id if found is not None else None
+        else:
+            self._selected_id = None
+        self._sync_segments_ui()
+        self._refresh_action_states()
+
+    def export_piece_to(
+        self,
+        out_path: Path | str | None = None,
+        seg_id: str | None = None,
+    ) -> Path | None:
+        target_id = seg_id or self._selected_id
+        if not target_id:
+            self.show_error("Select a segment before exporting a piece.", ErrorCode.E_UNKNOWN_ID)
+            return None
+        self.dismiss_error()
+        try:
+            saved_path = self.controller.export_segment(target_id, out_path=out_path)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return None
+
+        self._sync_segments_ui()
+        self._refresh_action_states()
+        self.toast.show_toast(f"Exported {target_id} to {saved_path.name}")
+        return saved_path
+
+    def prepare_replace_dialog(
+        self,
+        png_path: Path | str,
+        seg_id: str | None = None,
+    ) -> tuple[ReplaceReviewDialog, CanonicalRaster] | None:
+        """Validate replacement PNG and construct a connected ReplaceReviewDialog."""
+        target_id = seg_id or self._selected_id
+        if not target_id:
+            self.show_error("Select a segment to replace.", ErrorCode.E_UNKNOWN_ID)
+            return None
+
+        self.dismiss_error()
+        src = Path(png_path)
+        try:
+            candidate, stats = self.controller.prepare_replace(target_id, src)
+            seg = self.controller.get_segment(target_id)
+            before_reg, after_reg = self.controller.compute_preview_region_in_context(
+                seg.id, candidate.data
+            )
+        except ComixError as err:
+            self.show_comix_error(err)
+            return None
+
+        assert self.controller.composite_raster is not None
+        dlg = ReplaceReviewDialog(
+            segment=seg,
+            canvas_raster=self.controller.composite_raster,
+            before_region=before_reg,
+            after_region=after_reg,
+            stats=stats,
+            source_name=src.name,
+            parent=self,
+        )
+
+        def _apply_accepted() -> None:
+            self._apply_verified_replacement(seg.id, candidate, src.name)
+
+        dlg.accepted.connect(_apply_accepted)
+        self.last_replace_dialog = dlg
+        return dlg, candidate
+
+    def refresh(self) -> None:
+        """Synchronize viewport overlays, inspector state, and toolbar actions."""
+        self._sync_segments_ui()
+        self._refresh_action_states()
+
+    def build_replace_dialog(
+        self,
+        png_path: Path | str,
+        seg_id: str | None = None,
+    ) -> ReplaceReviewDialog | None:
+        """Construct and return a ReplaceReviewDialog without showing or blocking."""
+        prepared = self.prepare_replace_dialog(png_path, seg_id=seg_id)
+        return prepared[0] if prepared is not None else None
+
+    def trigger_replace_dialog(
+        self,
+        png_path: Path | str,
+        seg_id: str | None = None,
+        *,
+        modal: bool = True,
+    ) -> ReplaceReviewDialog | bool | None:
+        """Open Replace Review dialog; when modal=False, shows & returns the dialog directly."""
+        prepared = self.prepare_replace_dialog(png_path, seg_id=seg_id)
+        if prepared is None:
+            return False if modal else None
+        dlg, _candidate = prepared
+        if modal:
+            code = dlg.exec()
+            return code == int(QDialog.DialogCode.Accepted)
+        dlg.show()
+        return dlg
+
+    def export_image_async(self, out_path: Path | str) -> None:
+        """Encode composite PNG on QThreadPool without blocking the Qt UI thread."""
+        if not self.controller.is_open or self.controller.composite_raster is None:
+            return
+        assert self.controller.base_raster is not None
+        self.dismiss_error()
+        target = Path(out_path)
+        snapshot = self.controller.composite_raster.copy()
+        icc = self.controller.base_raster.icc_profile
+
+        task = _AsyncPngExportTask(
+            codec=self.controller.codec,
+            raster=snapshot,
+            out_path=target,
+            icc_profile=icc,
+        )
+        self._active_export_tasks.append(task)
+        self._export_in_flight = True
+        self.progress_label.setText("Exporting PNG…")
+        self._refresh_action_states()
+
+        def _done(saved_str: str) -> None:
+            if task in self._active_export_tasks:
+                self._active_export_tasks.remove(task)
+            self._export_in_flight = bool(self._active_export_tasks)
+            self.progress_label.setText("Exporting PNG…" if self._export_in_flight else "")
+            self._refresh_action_states()
+            self.toast.show_toast(f"Exported image to {Path(saved_str).name}")
+            self.export_completed.emit(saved_str)
+
+        def _failed(exc: object) -> None:
+            if task in self._active_export_tasks:
+                self._active_export_tasks.remove(task)
+            self._export_in_flight = bool(self._active_export_tasks)
+            self.progress_label.setText("Exporting PNG…" if self._export_in_flight else "")
+            self._refresh_action_states()
+            if isinstance(exc, ComixError):
+                self.show_comix_error(exc)
+            else:
+                self.show_error(f"Failed to export PNG: {exc}")
+
+        task.signals.completed.connect(_done)
+        task.signals.failed.connect(_failed)
+        self._thread_pool.start(task)
+
+    def wait_for_exports(self, timeout_ms: int = 5000) -> bool:
+        return self._thread_pool.waitForDone(timeout_ms)
+
+    def perform_undo(self) -> bool:
+        if not self.controller.is_open or not self.controller.undo_stack.can_undo:
+            return False
+        self.dismiss_error()
+        dirty = self.controller.undo()
+        if dirty is not None and self.controller.composite_raster is not None:
+            self.viewport.update_region(dirty, self.controller.composite_raster)
+        self._sync_segments_ui()
+        self._refresh_action_states()
+        self.toast.show_toast("Undid last replacement")
+        return dirty is not None
+
+    def perform_redo(self) -> bool:
+        if not self.controller.is_open or not self.controller.undo_stack.can_redo:
+            return False
+        self.dismiss_error()
+        dirty = self.controller.redo()
+        if dirty is not None and self.controller.composite_raster is not None:
+            self.viewport.update_region(dirty, self.controller.composite_raster)
+        self._sync_segments_ui()
+        self._refresh_action_states()
+        self.toast.show_toast("Redid replacement")
+        return dirty is not None
+
+    def handle_dropped_file(self, local_path: str) -> None:
+        path = Path(local_path)
+        if (
+            self.controller.is_open
+            and self._selected_id is not None
+            and path.suffix.lower() == ".png"
+        ):
+            self.trigger_replace_dialog(path, seg_id=self._selected_id, modal=True)
+        else:
+            self.open_image_path(path)
+
+    # --- Internal UI callbacks ---
+
+    def _apply_verified_replacement(
+        self,
+        seg_id: str,
+        candidate: CanonicalRaster,
+        source_name: str,
+    ) -> None:
+        try:
+            seg = self.controller.apply_replace(seg_id, candidate, source_name=source_name)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return
+        if self.controller.composite_raster is not None:
+            self.viewport.update_region(seg.export_rect, self.controller.composite_raster)
+        self._selected_id = seg.id
+        self._sync_segments_ui()
+        self._refresh_action_states()
+        self.toast.show_toast(f"Applied replacement to {seg.id}")
+
+    def _on_open_clicked(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open Image",
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)",
+        )
+        if not file_path:
+            return
+        try:
+            self.controller.codec.decode_image(Path(file_path))
+        except ComixError as err:
+            if err.code == ErrorCode.E_BIT_DEPTH:
+                ans = QMessageBox.question(
+                    self,
+                    "16-bit PNG Downconversion",
+                    f"{err.message}\n\nConvert 16-bit channels to 8-bit RGBA8 via rounding?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                )
+                if ans == QMessageBox.StandardButton.Yes:
+                    self.open_image_path(file_path, confirm_16bit_downconvert=True)
+                return
+        self.open_image_path(file_path)
+
+    def _on_export_piece_clicked(self) -> None:
+        if not self._selected_id:
+            return
+        default_name = f"{self._selected_id}.png"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            f"Export Piece {self._selected_id}",
+            default_name,
+            "PNG Image (*.png)",
+        )
+        if file_path:
+            self.export_piece_to(file_path, seg_id=self._selected_id)
+
+    def _on_edit_in_krita_clicked(self) -> None:
+        if not self._selected_id:
+            return
+        krita_exe = detect_krita_path()
+        if krita_exe is None:
+            self.show_error(
+                "Krita was not found in Program Files, AppData, or PATH. "
+                "Install Krita or use 'Export piece' and 'Replace…' with your editor."
+            )
+            return
+        piece_path = self.export_piece_to(out_path=None, seg_id=self._selected_id)
+        if piece_path is None:
+            return
+        seg_id = self._selected_id
+        watcher = self._piece_watchers.get(seg_id)
+        if watcher is None:
+            watcher = PieceFileWatcher(parent=self)
+            watcher.file_saved.connect(
+                lambda saved_p, sid=seg_id: self._on_watched_piece_saved(sid, saved_p)
+            )
+            self._piece_watchers[seg_id] = watcher
+        watcher.watch(piece_path)
+
+        try:
+            launch_krita(krita_exe, piece_path)
+            self.toast.show_toast(f"Opened {piece_path.name} in Krita (watching for saves)")
+        except OSError as exc:
+            self.show_error(f"Could not start Krita ({krita_exe}): {exc}")
+
+    def _on_watched_piece_saved(self, seg_id: str, saved_path: str) -> None:
+        if not self.controller.is_open:
+            return
+        try:
+            seg = self.controller.get_segment(seg_id)
+        except ComixError:
+            return
+        if seg.state == SegmentState.EXPORTED:
+            seg.state = SegmentState.EDITED
+            self.controller.persist_manifest()
+            self._sync_segments_ui()
+        self.trigger_replace_dialog(saved_path, seg_id=seg_id, modal=True)
+
+    def _on_replace_clicked(self) -> None:
+        if not self._selected_id:
+            return
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            f"Replace Piece {self._selected_id}",
+            "",
+            "PNG Image (*.png)",
+        )
+        if file_path:
+            self.trigger_replace_dialog(file_path, seg_id=self._selected_id, modal=True)
+
+    def _on_export_image_clicked(self) -> None:
+        if not self.controller.is_open:
+            return
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Composite Image",
+            "exported.png",
+            "PNG Image (*.png)",
+        )
+        if file_path:
+            self.export_image_async(file_path)
+
+    def _on_viewport_cursor_info(
+        self,
+        px: int,
+        py: int,
+        rgba: tuple[int, int, int, int] | None,
+    ) -> None:
+        if rgba is None:
+            self.cursor_label.setText("Cursor: (—, —)")
+            self.rgba_label.setText("RGBA: (—, —, —, —)")
+        else:
+            self.cursor_label.setText(f"Cursor: ({px}, {py})")
+            self.rgba_label.setText(f"RGBA: ({rgba[0]}, {rgba[1]}, {rgba[2]}, {rgba[3]})")
+
+    def _on_viewport_zoom_changed(self, zoom: float) -> None:
+        pct = zoom * 100.0
+        if abs(pct - round(pct)) < 0.05:
+            self.zoom_label.setText(f"Zoom: {int(round(pct))}%")
+        else:
+            self.zoom_label.setText(f"Zoom: {pct:.1f}%")
+
+    def _on_viewport_rect_drawn(self, rect: RectI) -> None:
+        self.add_rect_segment(rect)
+
+    def _on_viewport_rect_modified(self, seg_id: str, new_rect: RectI) -> None:
+        self.dismiss_error()
+        try:
+            self.controller.update_draft_rect(seg_id, new_rect)
+        except ComixError as err:
+            self.show_comix_error(err, also_inspector=True)
+            return
+        self._selected_id = seg_id
+        self._sync_segments_ui()
+
+    def _on_inspector_rect_committed(self, seg_id: str, rect: RectI) -> None:
+        self.dismiss_error()
+        try:
+            if seg_id:
+                seg = self.controller.update_draft_rect(seg_id, rect)
+            else:
+                seg = self.controller.add_rect_segment(rect)
+        except ComixError as err:
+            self.show_comix_error(err, also_inspector=True)
+            return
+        self._selected_id = seg.id
+        self._sync_segments_ui()
+        self._refresh_action_states()
+
+    def _on_inspector_duplicate_requested(self, seg_id: str) -> None:
+        self.dismiss_error()
+        try:
+            dup = self.controller.duplicate_as_new_segment(seg_id)
+        except ComixError as err:
+            self.show_comix_error(err, also_inspector=True)
+            return
+        self._selected_id = dup.id
+        self._sync_segments_ui()
+        self._refresh_action_states()
+        self.toast.show_toast(f"Duplicated {seg_id} as draft {dup.id}")
+
+    def _on_segment_selected(self, seg_id: str) -> None:
+        self._selected_id = seg_id or None
+        self.inspector.clear_inline_error()
+        self._sync_segments_ui()
+        self._refresh_action_states()
+
+    def _sync_segments_ui(self) -> None:
+        if not self.controller.is_open or self.controller.manifest is None:
+            self.viewport.set_segments([], None)
+            self.inspector.refresh_segments([], selected_id=None, thumbnails={})
+            return
+
+        segs = self.controller.manifest.segments
+        thumbs: dict[str, np.ndarray] = {}
+        for s in segs:
+            thumbs[s.id] = self.controller.extract_segment_current_patch(s.id)
+
+        self.viewport.set_segments(segs, self._selected_id)
+        self.inspector.refresh_segments(segs, selected_id=self._selected_id, thumbnails=thumbs)
+
+    def _refresh_action_states(self) -> None:
+        is_open = self.controller.is_open
+        has_sel = is_open and (self._selected_id is not None)
+        self.export_piece_btn.setEnabled(has_sel)
+        self.krita_btn.setEnabled(has_sel)
+        self.replace_btn.setEnabled(has_sel)
+        self.export_image_btn.setEnabled(is_open and not self._export_in_flight)
+        self.undo_btn.setEnabled(is_open and self.controller.undo_stack.can_undo)
+        self.redo_btn.setEnabled(is_open and self.controller.undo_stack.can_redo)
+
+    def _clear_piece_watchers(self) -> None:
+        for w in self._piece_watchers.values():
+            w.stop()
+        self._piece_watchers.clear()
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        mime = event.mimeData()
+        if mime.hasUrls():
+            for url in mime.urls():
+                if url.isLocalFile():
+                    _, ext = os.path.splitext(url.toLocalFile().lower())
+                    if ext in SUPPORTED_DROP_EXTS:
+                        event.acceptProposedAction()
+                        return
+        event.ignore()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        mime = event.mimeData()
+        if mime.hasUrls():
+            for url in mime.urls():
+                if url.isLocalFile():
+                    local = url.toLocalFile()
+                    _, ext = os.path.splitext(local.lower())
+                    if ext in SUPPORTED_DROP_EXTS:
+                        event.acceptProposedAction()
+                        self.handle_dropped_file(local)
+                        return
+        event.ignore()
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._clear_piece_watchers()
+        self._thread_pool.waitForDone(3000)
+        self.controller.cleanup()
+        super().closeEvent(event)
