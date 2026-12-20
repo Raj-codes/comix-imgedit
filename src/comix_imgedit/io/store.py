@@ -1,12 +1,13 @@
-"""On-disk project layout, piece/mask export, and content-addressed blob storage.
+"""On-disk project layout, piece/mask export, ownership persistence, and blob storage.
 
-Pure Python + NumPy + io.codecs + io.manifest only: zero Qt or core dependencies.
+Pure Python + NumPy + io.codecs + io.manifest + io.bundle only: zero Qt or core dependencies.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import tempfile
 import uuid
 from pathlib import Path
@@ -27,6 +28,7 @@ from comix_imgedit.contracts import (
     ProjectManifest,
     SegmentRecord,
 )
+from comix_imgedit.io.bundle import load_ownership_png, save_ownership_png
 from comix_imgedit.io.codecs import Codec
 from comix_imgedit.io.manifest import (
     canonical_mask_sha256,
@@ -189,27 +191,77 @@ class ProjectStore:
         )
 
         if mask is not None:
-            masks_dir = project_dir / "masks"
-            masks_dir.mkdir(parents=True, exist_ok=True)
-            mask_rel = f"masks/{segment.id}.mask.png"
-            mask_path = project_dir / "masks" / f"{segment.id}.mask.png"
-            self._codec.save_mask_png(mask, mask_path)
-            mask_sha = canonical_mask_sha256(mask)
-            area_px = int(np.count_nonzero(mask > 0))
-            coverage = (
-                segment.mask.coverage_rule
-                if segment.mask and segment.mask.coverage_rule
-                else COVERAGE_RULE
-            )
-            segment.mask = MaskSpec(
-                encoding="png_gray8_binary",
-                path=mask_rel,
-                coverage_rule=coverage,
-                area_px=area_px,
-                raster_sha256=mask_sha,
-            )
+            self.save_mask(project_dir, segment, mask)
 
         return piece_path
+
+    def save_mask(
+        self,
+        project_dir: Path,
+        segment: SegmentRecord,
+        mask: np.ndarray,
+    ) -> Path:
+        """Save an 8-bit grayscale mask PNG for `segment` and update `segment.mask`."""
+        project_dir = Path(project_dir)
+        masks_dir = project_dir / "masks"
+        masks_dir.mkdir(parents=True, exist_ok=True)
+        mask_rel = f"masks/{segment.id}.mask.png"
+        mask_path = masks_dir / f"{segment.id}.mask.png"
+        self._codec.save_mask_png(mask, mask_path)
+        mask_sha = canonical_mask_sha256(mask)
+        area_px = int(np.count_nonzero(mask > 0))
+        coverage = (
+            segment.mask.coverage_rule
+            if segment.mask and segment.mask.coverage_rule
+            else COVERAGE_RULE
+        )
+        segment.mask = MaskSpec(
+            encoding="png_gray8_binary",
+            path=mask_rel,
+            coverage_rule=coverage,
+            area_px=area_px,
+            raster_sha256=mask_sha,
+        )
+        return mask_path
+
+    def load_mask(self, project_dir: Path, rel_path: str) -> np.ndarray:
+        """Load an 8-bit grayscale mask PNG from a project-relative path."""
+        project_dir = Path(project_dir)
+        target = _resolve_project_rel_path(project_dir, rel_path)
+        return self._codec.load_mask_png(target)
+
+    def save_ownership(
+        self,
+        project_dir: Path,
+        manifest: ProjectManifest,
+        ownership: np.ndarray,
+        id_table: dict[str, str] | None = None,
+    ) -> Path:
+        """Atomically save 16-bit grayscale `ownership.png` and set `manifest.ownership_path`."""
+        project_dir = Path(project_dir)
+        rel_path = manifest.ownership_path or "ownership.png"
+        target = _resolve_project_rel_path(project_dir, rel_path)
+        save_ownership_png(ownership, target)
+        manifest.ownership_path = rel_path
+        if id_table is not None:
+            manifest.ownership_id_table = dict(id_table)
+        elif manifest.ownership_id_table is None:
+            manifest.ownership_id_table = {}
+        return target
+
+    def load_ownership(
+        self,
+        project_dir: Path,
+        manifest: ProjectManifest,
+    ) -> np.ndarray | None:
+        """Load 16-bit grayscale `ownership.png` when `manifest.ownership_path` is set."""
+        if not manifest.ownership_path:
+            return None
+        project_dir = Path(project_dir)
+        target = _resolve_project_rel_path(project_dir, manifest.ownership_path)
+        if not target.is_file():
+            return None
+        return load_ownership_png(target)
 
     def store_blob(
         self,
@@ -238,3 +290,184 @@ class ProjectStore:
         project_dir = Path(project_dir)
         target = _resolve_project_rel_path(project_dir, rel_path)
         return self._codec.decode_image(target)
+
+    def save_project(
+        self,
+        project_dir: Path,
+        manifest: ProjectManifest,
+        *,
+        base_raster: CanonicalRaster | None = None,
+        patches: dict[str, np.ndarray] | None = None,
+        masks: dict[str, np.ndarray] | None = None,
+        ownership: np.ndarray | None = None,
+        source_project_dir: Path | None = None,
+    ) -> Path:
+        """Persist a full `.cxproj/` layout cleanly, preserving unknown manifest/segment fields.
+
+        Works with or without `base_raster` (manifest-only / piece-only reconstruction projects).
+        When `source_project_dir` differs from `project_dir`, existing referenced pieces, masks,
+        blobs, ICC profile, base, and ownership files are copied across if not overwritten.
+        """
+        project_dir = Path(project_dir)
+        project_dir.mkdir(parents=True, exist_ok=True)
+        (project_dir / "pieces").mkdir(parents=True, exist_ok=True)
+        (project_dir / "masks").mkdir(parents=True, exist_ok=True)
+        (project_dir / "blobs").mkdir(parents=True, exist_ok=True)
+
+        src_root = Path(source_project_dir).resolve() if source_project_dir is not None else None
+        dst_root = project_dir.resolve()
+        if src_root is not None and src_root != dst_root and src_root.is_dir():
+            for subdir in ("pieces", "masks", "blobs"):
+                src_sub = src_root / subdir
+                if src_sub.is_dir():
+                    for item in src_sub.iterdir():
+                        if item.is_file():
+                            dst_item = project_dir / subdir / item.name
+                            if not dst_item.exists():
+                                shutil.copy2(item, dst_item)
+            for opt_rel in (
+                manifest.canvas.icc_profile.path,
+                manifest.base.path if manifest.base else None,
+                manifest.ownership_path,
+            ):
+                if opt_rel:
+                    src_opt = _resolve_project_rel_path(src_root, opt_rel)
+                    dst_opt = _resolve_project_rel_path(project_dir, opt_rel)
+                    if src_opt.is_file() and not dst_opt.exists():
+                        dst_opt.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src_opt, dst_opt)
+
+        icc_bytes: bytes | None = None
+        if base_raster is not None and base_raster.icc_profile is not None:
+            icc_bytes = base_raster.icc_profile
+            icc_rel = manifest.canvas.icc_profile.path or "profile.icc"
+            _atomic_write_bytes(icc_bytes, _resolve_project_rel_path(project_dir, icc_rel))
+        else:
+            icc_bytes = self._read_project_icc(project_dir, manifest)
+
+        if base_raster is not None and manifest.base is not None and manifest.base.path:
+            base_target = _resolve_project_rel_path(project_dir, manifest.base.path)
+            if not base_target.is_file():
+                self._codec.save_png(
+                    base_raster.data,
+                    base_target,
+                    icc_profile=icc_bytes,
+                )
+
+        if masks:
+            for seg in manifest.segments:
+                mask_arr = masks.get(seg.id)
+                if mask_arr is None:
+                    continue
+                if seg.mask.encoding != "full_rect":
+                    mask_rel = seg.mask.path or f"masks/{seg.id}.mask.png"
+                    mask_target = _resolve_project_rel_path(project_dir, mask_rel)
+                    if not mask_target.is_file():
+                        self._codec.save_mask_png(mask_arr, mask_target)
+                    mask_sha = canonical_mask_sha256(mask_arr)
+                    area_px = int(np.count_nonzero(mask_arr > 0))
+                    seg.mask = MaskSpec(
+                        encoding="png_gray8_binary",
+                        path=mask_rel,
+                        coverage_rule=seg.mask.coverage_rule or COVERAGE_RULE,
+                        area_px=area_px,
+                        raster_sha256=mask_sha,
+                    )
+                elif not bool(np.all(mask_arr > 0)):
+                    self.save_mask(project_dir, seg, mask_arr)
+
+        if patches:
+            for seg in manifest.segments:
+                patch_arr = patches.get(seg.id)
+                if patch_arr is None:
+                    continue
+                if seg.content.current is not None:
+                    cur_target = _resolve_project_rel_path(project_dir, seg.content.current.path)
+                    if not cur_target.is_file():
+                        self._codec.save_png(
+                            patch_arr,
+                            cur_target,
+                            icc_profile=icc_bytes,
+                        )
+                elif seg.content.original is not None:
+                    orig_target = _resolve_project_rel_path(project_dir, seg.content.original.path)
+                    if not orig_target.is_file():
+                        text_meta = {PNG_TEXT_KEY: f"{manifest.project_id}/{seg.id}"}
+                        self._codec.save_png(
+                            patch_arr,
+                            orig_target,
+                            icc_profile=icc_bytes,
+                            text_metadata=text_meta,
+                        )
+
+        if ownership is not None:
+            self.save_ownership(
+                project_dir,
+                manifest,
+                ownership,
+                id_table=manifest.ownership_id_table,
+            )
+
+        self.save_manifest(project_dir, manifest)
+        return project_dir
+
+    def load_project(
+        self,
+        project_dir: Path,
+    ) -> tuple[
+        ProjectManifest,
+        CanonicalRaster | None,
+        dict[str, np.ndarray],
+        dict[str, np.ndarray],
+        np.ndarray | None,
+    ]:
+        """Load `(manifest, base_raster_or_none, patches, masks, ownership_or_none)`.
+
+        Works cleanly when `base.png` has been deleted (returns `base_raster = None` while loading
+        all available segment patches, non-rect masks, and optional 16-bit `ownership.png`).
+        """
+        project_dir = Path(project_dir)
+        manifest = self.load_manifest(project_dir)
+
+        icc_bytes = self._read_project_icc(project_dir, manifest)
+
+        base_raster: CanonicalRaster | None = None
+        if manifest.base is not None and manifest.base.path:
+            base_path = _resolve_project_rel_path(project_dir, manifest.base.path)
+            if base_path.is_file():
+                decoded_base = self._codec.decode_image(base_path)
+                if decoded_base.icc_profile is None and icc_bytes is not None:
+                    decoded_base.icc_profile = icc_bytes
+                decoded_base.orientation_applied = manifest.base.orientation_applied
+                base_raster = decoded_base
+
+        patches: dict[str, np.ndarray] = {}
+        masks: dict[str, np.ndarray] = {}
+
+        for seg in manifest.segments:
+            # Load mask if non-rectangular and present on disk
+            if seg.mask.encoding != "full_rect" and seg.mask.path:
+                mask_path = _resolve_project_rel_path(project_dir, seg.mask.path)
+                if mask_path.is_file():
+                    masks[seg.id] = self._codec.load_mask_png(mask_path)
+
+            # Prefer current replacement blob if present; otherwise load original piece if present
+            loaded_patch: np.ndarray | None = None
+            if seg.content.current is not None and seg.content.current.path:
+                cur_path = _resolve_project_rel_path(project_dir, seg.content.current.path)
+                if cur_path.is_file():
+                    loaded_patch = self._codec.decode_image(cur_path).data
+            if (
+                loaded_patch is None
+                and seg.content.original is not None
+                and seg.content.original.path
+            ):
+                orig_path = _resolve_project_rel_path(project_dir, seg.content.original.path)
+                if orig_path.is_file():
+                    loaded_patch = self._codec.decode_image(orig_path).data
+
+            if loaded_patch is not None:
+                patches[seg.id] = np.ascontiguousarray(loaded_patch, dtype=np.uint8)
+
+        ownership = self.load_ownership(project_dir, manifest)
+        return manifest, base_raster, patches, masks, ownership

@@ -498,13 +498,25 @@ def test_at04_rect_noise_replacement_leaves_outside_strictly_equal(
     assert np.array_equal(composited[outside_mask], base[outside_mask])
 
 
-@pytest.mark.xfail(reason="Phase 2", strict=False)
-def test_at04_curved_vector_mask_exterior_isolation() -> None:
-    """AT-04 (curved/polygon mask subset): Scheduled for Phase 2 vector masks."""
-    import importlib
+def test_at04_curved_vector_mask_exterior_isolation(engine: EngineProtocol) -> None:
+    """AT-04 (curved vector mask subset): exterior pixels remain strictly unchanged."""
+    from comix_imgedit.core.rasterizer import rasterize_path, tight_bbox_from_mask
 
-    rasterizer = importlib.import_module("comix_imgedit.core.mask_rasterizer")
-    assert hasattr(rasterizer, "rasterize_polygon_mask")
+    base = unique_rgba(256, 192)
+    cmds = [
+        ["M", 80.0, 60.0],
+        ["C", 110.0, 35.0, 170.0, 45.0, 180.0, 96.0],
+        ["C", 185.0, 145.0, 100.0, 155.0, 80.0, 60.0],
+        ["Z"],
+    ]
+    full_mask = rasterize_path(cmds, 256, 192)
+    bbox, mask_crop = tight_bbox_from_mask(full_mask)
+    rng = np.random.default_rng(42)
+    noise = rng.integers(0, 256, size=(bbox.h, bbox.w, 4), dtype=np.uint8)
+    out = engine.composite_patch(base, noise, bbox, mask=mask_crop, bbox=bbox)
+    assert np.array_equal(out[full_mask == 0], base[full_mask == 0])
+    sub_out = out[bbox.y : bbox.y2, bbox.x : bbox.x2]
+    assert np.array_equal(sub_out[mask_crop > 0], noise[mask_crop > 0])
 
 
 # ==============================================================================

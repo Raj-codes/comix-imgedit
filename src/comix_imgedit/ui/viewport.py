@@ -1,10 +1,12 @@
-"""Pixel-accurate RGBA8 canvas viewport with halving box-filter mip pyramid."""
+"""Pixel-accurate RGBA8 canvas viewport with halving box-filter mip pyramid and vector tools."""
 
 from __future__ import annotations
 
 import math
 import os
+from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
 import numpy as np
 from PySide6.QtCore import QEvent, QLineF, QPointF, QRect, QRectF, Qt, QTimer, Signal
@@ -17,38 +19,67 @@ from PySide6.QtGui import (
     QKeyEvent,
     QMouseEvent,
     QPainter,
+    QPainterPath,
     QPaintEvent,
     QPen,
     QPixmap,
+    QPolygonF,
     QWheelEvent,
 )
 from PySide6.QtWidgets import QWidget
 
-from comix_imgedit.contracts import RectI, SegmentRecord, SegmentState
+from comix_imgedit.contracts import RectI, SegmentKind, SegmentRecord, SegmentState
 
 MIN_ZOOM = 0.02
 MAX_ZOOM = 64.0
 MAX_MIP_LEVELS = 8
 HANDLE_HALF_PX = 4.0
 HANDLE_HIT_PX = 7.0
+CLOSE_VERTEX_HIT_PX = 10.0
 SUPPORTED_DROP_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+
+# Distinct muted colors for non-selected segment outlines
+_SEGMENT_PALETTE = (
+    QColor(96, 165, 250, 195),   # blue
+    QColor(52, 211, 153, 195),   # emerald
+    QColor(251, 191, 36, 195),   # amber
+    QColor(192, 132, 252, 195),  # purple
+    QColor(244, 114, 182, 195),  # pink
+    QColor(56, 189, 248, 195),   # sky
+)
 
 
 class ViewportTool(StrEnum):
     SELECT = "select"
     RECT = "rect"
     PAN = "pan"
+    ELLIPSE = "ellipse"
+    POLYGON = "polygon"
+    BEZIER = "bezier"
+    FREEHAND = "freehand"
+    CUT = "cut"
 
 
 class _DragMode(StrEnum):
     NONE = "none"
     PAN = "pan"
     DRAW_RECT = "draw_rect"
+    DRAW_ELLIPSE = "draw_ellipse"
+    DRAW_FREEHAND = "draw_freehand"
+    DRAW_CUT = "draw_cut"
+    DRAG_BEZIER_HANDLE = "drag_bezier_handle"
     MOVE_DRAFT = "move_draft"
     RESIZE_NW = "resize_nw"
     RESIZE_NE = "resize_ne"
     RESIZE_SW = "resize_sw"
     RESIZE_SE = "resize_se"
+
+
+@dataclass
+class _BezierNode:
+    anchor: tuple[float, float]
+    in_handle: tuple[float, float]
+    out_handle: tuple[float, float]
 
 
 def _box_downsample_2x(src: np.ndarray) -> np.ndarray:
@@ -139,15 +170,82 @@ def _make_checker_brush(tile_px: int = 12) -> QBrush:
     return QBrush(pm)
 
 
+def _make_overlap_stripe_brush() -> QBrush:
+    pm = QPixmap(10, 10)
+    pm.fill(QColor(245, 158, 11, 28))
+    p = QPainter(pm)
+    pen = QPen(QColor(251, 191, 36, 130), 1.5)
+    p.setPen(pen)
+    p.drawLine(0, 10, 10, 0)
+    p.drawLine(-5, 5, 5, -5)
+    p.drawLine(5, 15, 15, 5)
+    p.end()
+    return QBrush(pm)
+
+
+def _extract_mask_outline_edges(
+    mask: np.ndarray,
+    bbox: RectI,
+    max_edges: int = 4000,
+) -> list[tuple[float, float, float, float]]:
+    """Compute canonical boundary edges (x0, y0, x1, y1) around nonzero pixels of a mask."""
+    m = mask > 0
+    h, w = m.shape
+    step = 1
+    if h * w > 512 * 512:
+        step = max(1, int(math.ceil(math.sqrt((h * w) / (256 * 256)))))
+        m = m[::step, ::step]
+        h, w = m.shape
+
+    pad = np.pad(m, 1, mode="constant", constant_values=False)
+    cur = pad[1:-1, 1:-1]
+
+    edges: list[tuple[float, float, float, float]] = []
+    ox, oy = float(bbox.x), float(bbox.y)
+
+    # Top edges: cur & ~pad[:-2, 1:-1]
+    ty, tx = np.nonzero(cur & (~pad[:-2, 1:-1]))
+    for y, x in zip(ty.tolist(), tx.tolist(), strict=False):
+        edges.append((ox + x * step, oy + y * step, ox + (x + 1) * step, oy + y * step))
+
+    # Bottom edges: cur & ~pad[2:, 1:-1]
+    by, bx = np.nonzero(cur & (~pad[2:, 1:-1]))
+    for y, x in zip(by.tolist(), bx.tolist(), strict=False):
+        edges.append(
+            (ox + x * step, oy + (y + 1) * step, ox + (x + 1) * step, oy + (y + 1) * step)
+        )
+
+    # Left edges: cur & ~pad[1:-1, :-2]
+    ly, lx = np.nonzero(cur & (~pad[1:-1, :-2]))
+    for y, x in zip(ly.tolist(), lx.tolist(), strict=False):
+        edges.append((ox + x * step, oy + y * step, ox + x * step, oy + (y + 1) * step))
+
+    # Right edges: cur & ~pad[1:-1, 2:]
+    ry, rx = np.nonzero(cur & (~pad[1:-1, 2:]))
+    for y, x in zip(ry.tolist(), rx.tolist(), strict=False):
+        edges.append(
+            (ox + (x + 1) * step, oy + y * step, ox + (x + 1) * step, oy + (y + 1) * step)
+        )
+
+    if len(edges) > max_edges:
+        stride = max(1, len(edges) // max_edges)
+        edges = edges[::stride]
+    return edges
+
+
 class ViewportWidget(QWidget):
-    """High-speed canonical RGBA8 viewport with exact integer snapping and dirty-rect updates."""
+    """High-speed canonical RGBA8 viewport with exact integer snapping and vector tools."""
 
     cursor_info = Signal(int, int, object)
     zoom_changed = Signal(float)
     rect_drawn = Signal(object)
     rect_modified = Signal(str, object)
+    shape_drawn = Signal(object, object)
+    cut_drawn = Signal(str, object)
     segment_selected = Signal(str)
     file_dropped = Signal(str)
+    file_dropped_on_segment = Signal(str, str)
+    tool_changed = Signal(object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -171,14 +269,30 @@ class ViewportWidget(QWidget):
         self._drag_mode: _DragMode = _DragMode.NONE
         self._drag_start_view: QPointF = QPointF()
         self._drag_cur_view: QPointF = QPointF()
+        self._hover_view: QPointF = QPointF()
+        self._has_hover: bool = False
         self._pan_origin: tuple[float, float] = (0.0, 0.0)
         self._active_orig_rect: RectI | None = None
         self._preview_rect: RectI | None = None
 
+        # Interactive vector/cut preview state (in canonical coordinates)
+        self._preview_ellipse: tuple[float, float, float, float] | None = None
+        self._poly_points: list[tuple[float, float]] = []
+        self._bezier_nodes: list[_BezierNode] = []
+        self._freehand_points: list[tuple[float, float]] = []
+        self._cut_points: list[tuple[float, float]] = []
+
         self._segments: list[SegmentRecord] = []
+        self._masks: dict[str, np.ndarray] = {}
         self._selected_id: str | None = None
+        self._outline_cache: dict[
+            tuple[str, int, int, int, int, str | int],
+            list[tuple[float, float, float, float]],
+        ] = {}
+        self._overlap_rects: list[RectI] = []
 
         self._checker_brush: QBrush = _make_checker_brush(10)
+        self._overlap_brush: QBrush = _make_overlap_stripe_brush()
         self._ants_offset: float = 0.0
         self._ants_timer = QTimer(self)
         self._ants_timer.setInterval(120)
@@ -215,9 +329,30 @@ class ViewportWidget(QWidget):
     def mip_count(self) -> int:
         return len(self._level_arrays)
 
+    @property
+    def overlap_rects(self) -> list[RectI]:
+        return list(self._overlap_rects)
+
     def set_tool(self, tool: ViewportTool | str) -> None:
-        self._tool = ViewportTool(tool)
+        new_tool = ViewportTool(tool)
+        if new_tool != self._tool:
+            self.cancel_active_drawing()
+            self._tool = new_tool
+            self.tool_changed.emit(self._tool)
+        else:
+            self._tool = new_tool
         self._sync_cursor()
+        self.update()
+
+    def cancel_active_drawing(self) -> None:
+        self._drag_mode = _DragMode.NONE
+        self._preview_rect = None
+        self._preview_ellipse = None
+        self._poly_points.clear()
+        self._bezier_nodes.clear()
+        self._freehand_points.clear()
+        self._cut_points.clear()
+        self.update()
 
     def set_raster(self, raster: np.ndarray, *, fit: bool = True) -> None:
         """Load a canonical (H, W, 4) uint8 RGBA8 raster and build its halving mip pyramid."""
@@ -235,8 +370,7 @@ class ViewportWidget(QWidget):
             self._level_arrays.append(cur)
 
         self._level_qimages = [_wrap_rgba_qimage(arr) for arr in self._level_arrays]
-        self._preview_rect = None
-        self._drag_mode = _DragMode.NONE
+        self.cancel_active_drawing()
 
         if fit:
             if self.width() > 32 and self.height() > 32:
@@ -301,9 +435,13 @@ class ViewportWidget(QWidget):
         self,
         segments: list[SegmentRecord],
         selected_id: str | None = None,
+        masks: dict[str, np.ndarray] | None = None,
     ) -> None:
         self._segments = list(segments)
+        if masks is not None:
+            self._masks = dict(masks)
         self._selected_id = selected_id or None
+        self._recompute_overlaps()
         if self._enable_ants_animation and self._selected_id is not None:
             if not self._ants_timer.isActive():
                 self._ants_timer.start()
@@ -387,6 +525,12 @@ class ViewportWidget(QWidget):
         cx, cy = self.view_to_canonical(vx, vy)
         return (math.floor(cx), math.floor(cy))
 
+    def _clamped_canonical_point(self, pos: QPointF) -> tuple[float, float]:
+        cx, cy = self.view_to_canonical(pos.x(), pos.y())
+        cx = max(0.0, min(float(self._canvas_w), float(cx)))
+        cy = max(0.0, min(float(self._canvas_h), float(cy)))
+        return (round(cx, 3), round(cy, 3))
+
     def snap_drag_edges(
         self,
         vx0: float,
@@ -410,6 +554,29 @@ class ViewportWidget(QWidget):
         if w <= 0 or h <= 0:
             return None
         return RectI(x_lo, y_lo, w, h)
+
+    def _compute_ellipse_from_view_drag(
+        self,
+        vx0: float,
+        vy0: float,
+        vx1: float,
+        vy1: float,
+    ) -> tuple[float, float, float, float] | None:
+        if self._canvas_w <= 0 or self._canvas_h <= 0:
+            return None
+        cx0, cy0 = self.view_to_canonical(vx0, vy0)
+        cx1, cy1 = self.view_to_canonical(vx1, vy1)
+        x0 = max(0.0, min(float(self._canvas_w), cx0))
+        y0 = max(0.0, min(float(self._canvas_h), cy0))
+        x1 = max(0.0, min(float(self._canvas_w), cx1))
+        y1 = max(0.0, min(float(self._canvas_h), cy1))
+        rx = abs(x1 - x0) * 0.5
+        ry = abs(y1 - y0) * 0.5
+        if rx < 0.5 or ry < 0.5:
+            return None
+        cx = (x0 + x1) * 0.5
+        cy = (y0 + y1) * 0.5
+        return (round(cx, 3), round(cy, 3), round(rx, 3), round(ry, 3))
 
     def select_mip_level(self) -> int:
         """Return 0 whenever zoom >= 1.0; halving mip index only when zoom < 1.0."""
@@ -481,8 +648,19 @@ class ViewportWidget(QWidget):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(canvas_dest)
 
-        self._paint_segments(painter)
+        if self._segments or self._drag_mode != _DragMode.NONE or self._has_active_vector_preview():
+            self._paint_segments(painter)
+            self._paint_interactive_previews(painter)
         painter.end()
+
+    def _has_active_vector_preview(self) -> bool:
+        return bool(
+            self._preview_ellipse is not None
+            or self._poly_points
+            or self._bezier_nodes
+            or self._freehand_points
+            or self._cut_points
+        )
 
     def _paint_pixel_grid(
         self,
@@ -522,19 +700,35 @@ class ViewportWidget(QWidget):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
-        for seg in self._segments:
+        # 1. Overlap preview indicator when patch segments overlap
+        if self._overlap_rects:
+            ov_pen = QPen(QColor(245, 158, 11, 210), 1.2, Qt.PenStyle.DotLine)
+            for ov_rect in self._overlap_rects:
+                rv = self.canonical_rect_to_view(ov_rect)
+                painter.fillRect(rv, self._overlap_brush)
+                painter.setPen(ov_pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(rv)
+
+        # 2. Non-selected segment outlines (subtle colored dashed borders + mask outline)
+        for idx, seg in enumerate(self._segments):
             if seg.id == self._selected_id:
                 continue
-            r_view = self.canonical_rect_to_view(seg.bbox)
-            color = (
-                QColor(96, 165, 250, 150)
-                if seg.state == SegmentState.DRAFT
-                else QColor(52, 211, 153, 150)
-            )
-            painter.setPen(QPen(color, 1.0))
+            color = _SEGMENT_PALETTE[idx % len(_SEGMENT_PALETTE)]
+            dash_pen = QPen(color, 1.2, Qt.PenStyle.DashLine)
+            painter.setPen(dash_pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRect(r_view)
 
+            mask = self._masks.get(seg.id)
+            if mask is not None and seg.kind != SegmentKind.RECT:
+                self._paint_mask_outline(painter, seg, mask, dash_pen)
+                subtle_bbox_pen = QPen(QColor(color.red(), color.green(), color.blue(), 75), 1.0)
+                painter.setPen(subtle_bbox_pen)
+                painter.drawRect(self.canonical_rect_to_view(seg.bbox))
+            else:
+                painter.drawRect(self.canonical_rect_to_view(seg.bbox))
+
+        # 3. Selected segment (crisp highlight for mask outline + bbox/handles)
         selected = self._get_selected_segment()
         if selected is not None:
             active_rect = (
@@ -545,10 +739,21 @@ class ViewportWidget(QWidget):
                 )
                 else selected.bbox
             )
+            is_draft = selected.state == SegmentState.DRAFT
+            sel_mask = self._masks.get(selected.id)
+            if sel_mask is not None and selected.kind != SegmentKind.RECT:
+                shadow_pen = QPen(QColor(15, 17, 21, 230), 2.6)
+                hi_pen = QPen(
+                    QColor("#60a5fa") if is_draft else QColor("#34d399"),
+                    1.6,
+                )
+                self._paint_mask_outline(painter, selected, sel_mask, shadow_pen)
+                self._paint_mask_outline(painter, selected, sel_mask, hi_pen)
             self._paint_high_contrast_box(
                 painter,
                 self.canonical_rect_to_view(active_rect),
-                is_draft=(selected.state == SegmentState.DRAFT),
+                is_draft=is_draft,
+                show_handles=(is_draft and selected.kind == SegmentKind.RECT),
             )
 
         if self._drag_mode == _DragMode.DRAW_RECT and self._preview_rect is not None:
@@ -556,9 +761,44 @@ class ViewportWidget(QWidget):
                 painter,
                 self.canonical_rect_to_view(self._preview_rect),
                 is_draft=True,
+                show_handles=True,
             )
 
         painter.restore()
+
+    def _paint_mask_outline(
+        self,
+        painter: QPainter,
+        seg: SegmentRecord,
+        mask: np.ndarray,
+        pen: QPen,
+    ) -> None:
+        key = (
+            seg.id,
+            seg.bbox.x,
+            seg.bbox.y,
+            seg.bbox.w,
+            seg.bbox.h,
+            seg.mask.raster_sha256 or id(mask),
+        )
+        edges = self._outline_cache.get(key)
+        if edges is None:
+            edges = _extract_mask_outline_edges(mask, seg.bbox)
+            if len(self._outline_cache) > 128:
+                self._outline_cache.clear()
+            self._outline_cache[key] = edges
+
+        if not edges:
+            return
+        z = self._zoom
+        px = self._pan_x
+        py = self._pan_y
+        lines = [
+            QLineF(px + x0 * z, py + y0 * z, px + x1 * z, py + y1 * z)
+            for (x0, y0, x1, y1) in edges
+        ]
+        painter.setPen(pen)
+        painter.drawLines(lines)
 
     def _paint_high_contrast_box(
         self,
@@ -566,8 +806,9 @@ class ViewportWidget(QWidget):
         r_view: QRectF,
         *,
         is_draft: bool,
+        show_handles: bool = True,
     ) -> None:
-        painter.setBrush(QColor(59, 130, 246, 24) if is_draft else QColor(16, 185, 129, 20))
+        painter.setBrush(QColor(59, 130, 246, 20) if is_draft else QColor(16, 185, 129, 18))
         base_pen = QPen(QColor(15, 17, 21, 230), 2.0)
         painter.setPen(base_pen)
         painter.drawRect(r_view)
@@ -583,7 +824,7 @@ class ViewportWidget(QWidget):
         painter.setPen(dash_pen)
         painter.drawRect(r_view)
 
-        if is_draft:
+        if show_handles:
             corners = [
                 r_view.topLeft(),
                 r_view.topRight(),
@@ -601,6 +842,108 @@ class ViewportWidget(QWidget):
                 )
                 painter.drawRect(h_rect)
 
+    def _paint_interactive_previews(self, painter: QPainter) -> None:
+        if not self._has_active_vector_preview():
+            return
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        # 1. Ellipse preview
+        if self._preview_ellipse is not None:
+            cx, cy, rx, ry = self._preview_ellipse
+            tl = self.canonical_to_view(cx - rx, cy - ry)
+            erect = QRectF(tl.x(), tl.y(), 2.0 * rx * self._zoom, 2.0 * ry * self._zoom)
+            painter.setBrush(QColor(59, 130, 246, 32))
+            painter.setPen(QPen(QColor("#0f1115"), 2.4))
+            painter.drawEllipse(erect)
+            painter.setPen(QPen(QColor("#60a5fa"), 1.5, Qt.PenStyle.DashLine))
+            painter.drawEllipse(erect)
+
+        # 2. Polygon preview
+        if self._poly_points:
+            vpts = [self.canonical_to_view(x, y) for (x, y) in self._poly_points]
+            poly = QPolygonF(vpts)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor("#0f1115"), 2.4))
+            painter.drawPolyline(poly)
+            painter.setPen(QPen(QColor("#38bdf8"), 1.6))
+            painter.drawPolyline(poly)
+            if self._has_hover:
+                painter.setPen(QPen(QColor("#93c5fd"), 1.2, Qt.PenStyle.DashLine))
+                painter.drawLine(vpts[-1], self._hover_view)
+            painter.setPen(QPen(QColor("#0f1115"), 1.0))
+            for idx, vp in enumerate(vpts):
+                painter.setBrush(QColor("#fbbf24") if idx == 0 else QColor("#f8fafc"))
+                painter.drawEllipse(vp, 3.5, 3.5)
+
+        # 3. Bézier preview with tangent handles
+        if self._bezier_nodes:
+            path = QPainterPath()
+            first_v = self.canonical_to_view(*self._bezier_nodes[0].anchor)
+            path.moveTo(first_v)
+            for i in range(1, len(self._bezier_nodes)):
+                prev_n = self._bezier_nodes[i - 1]
+                cur_n = self._bezier_nodes[i]
+                c1 = self.canonical_to_view(*prev_n.out_handle)
+                c2 = self.canonical_to_view(*cur_n.in_handle)
+                p_end = self.canonical_to_view(*cur_n.anchor)
+                path.cubicTo(c1, c2, p_end)
+
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor("#0f1115"), 2.4))
+            painter.drawPath(path)
+            painter.setPen(QPen(QColor("#c084fc"), 1.6))
+            painter.drawPath(path)
+
+            if self._has_hover and self._drag_mode != _DragMode.DRAG_BEZIER_HANDLE:
+                last_n = self._bezier_nodes[-1]
+                preview_p = QPainterPath(self.canonical_to_view(*last_n.anchor))
+                preview_p.cubicTo(
+                    self.canonical_to_view(*last_n.out_handle),
+                    self._hover_view,
+                    self._hover_view,
+                )
+                painter.setPen(QPen(QColor(192, 132, 252, 150), 1.2, Qt.PenStyle.DashLine))
+                painter.drawPath(preview_p)
+
+            handle_pen = QPen(QColor("#a855f7"), 1.0)
+            for idx, node in enumerate(self._bezier_nodes):
+                av = self.canonical_to_view(*node.anchor)
+                iv = self.canonical_to_view(*node.in_handle)
+                ov = self.canonical_to_view(*node.out_handle)
+                painter.setPen(handle_pen)
+                painter.drawLine(iv, av)
+                painter.drawLine(av, ov)
+                painter.setBrush(QColor("#e9d5ff"))
+                painter.drawEllipse(iv, 2.5, 2.5)
+                painter.drawEllipse(ov, 2.5, 2.5)
+                painter.setPen(QPen(QColor("#0f1115"), 1.0))
+                painter.setBrush(QColor("#fbbf24") if idx == 0 else QColor("#f8fafc"))
+                painter.drawRect(QRectF(av.x() - 3.0, av.y() - 3.0, 6.0, 6.0))
+
+        # 4. Freehand lasso stroke preview
+        if self._freehand_points:
+            vpts = [self.canonical_to_view(x, y) for (x, y) in self._freehand_points]
+            poly = QPolygonF(vpts)
+            painter.setBrush(QColor(52, 211, 153, 28))
+            painter.setPen(QPen(QColor("#0f1115"), 2.4))
+            painter.drawPolyline(poly)
+            painter.setPen(QPen(QColor("#34d399"), 1.6))
+            painter.drawPolyline(poly)
+
+        # 5. Cut line preview across selected draft segment
+        if self._cut_points:
+            vpts = [self.canonical_to_view(x, y) for (x, y) in self._cut_points]
+            poly = QPolygonF(vpts)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor("#0f1115"), 2.8))
+            painter.drawPolyline(poly)
+            painter.setPen(QPen(QColor("#f87171"), 1.8, Qt.PenStyle.DashLine))
+            painter.drawPolyline(poly)
+
+        painter.restore()
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         self.setFocus()
         if not self.has_raster:
@@ -609,6 +952,12 @@ class ViewportWidget(QWidget):
 
         pos = event.position()
         btn = event.button()
+
+        if btn == Qt.MouseButton.RightButton:
+            if self._poly_points or self._bezier_nodes:
+                self.cancel_active_drawing()
+                event.accept()
+                return
 
         is_pan_click = btn == Qt.MouseButton.LeftButton and (
             self._space_held or self._tool == ViewportTool.PAN
@@ -626,7 +975,12 @@ class ViewportWidget(QWidget):
             return
 
         selected = self._get_selected_segment()
-        if selected is not None and selected.state == SegmentState.DRAFT:
+        if (
+            self._tool in {ViewportTool.SELECT, ViewportTool.RECT}
+            and selected is not None
+            and selected.state == SegmentState.DRAFT
+            and selected.kind == SegmentKind.RECT
+        ):
             handle_mode = self._hit_test_handles(pos, selected.bbox)
             if handle_mode != _DragMode.NONE:
                 self._drag_mode = handle_mode
@@ -644,6 +998,58 @@ class ViewportWidget(QWidget):
             event.accept()
             return
 
+        if self._tool == ViewportTool.ELLIPSE:
+            self._drag_mode = _DragMode.DRAW_ELLIPSE
+            self._drag_start_view = pos
+            self._drag_cur_view = pos
+            self._preview_ellipse = None
+            event.accept()
+            return
+
+        if self._tool == ViewportTool.POLYGON:
+            if len(self._poly_points) >= 3:
+                first_v = self.canonical_to_view(*self._poly_points[0])
+                if math.hypot(pos.x() - first_v.x(), pos.y() - first_v.y()) <= CLOSE_VERTEX_HIT_PX:
+                    self.commit_active_shape()
+                    event.accept()
+                    return
+            pt = self._clamped_canonical_point(pos)
+            self._poly_points.append(pt)
+            self.update()
+            event.accept()
+            return
+
+        if self._tool == ViewportTool.BEZIER:
+            if len(self._bezier_nodes) >= 2:
+                first_v = self.canonical_to_view(*self._bezier_nodes[0].anchor)
+                if math.hypot(pos.x() - first_v.x(), pos.y() - first_v.y()) <= CLOSE_VERTEX_HIT_PX:
+                    self.commit_active_shape()
+                    event.accept()
+                    return
+            pt = self._clamped_canonical_point(pos)
+            self._bezier_nodes.append(_BezierNode(anchor=pt, in_handle=pt, out_handle=pt))
+            self._drag_mode = _DragMode.DRAG_BEZIER_HANDLE
+            self._drag_start_view = pos
+            self.update()
+            event.accept()
+            return
+
+        if self._tool == ViewportTool.FREEHAND:
+            pt = self._clamped_canonical_point(pos)
+            self._freehand_points = [pt]
+            self._drag_mode = _DragMode.DRAW_FREEHAND
+            self.update()
+            event.accept()
+            return
+
+        if self._tool == ViewportTool.CUT:
+            pt = self._clamped_canonical_point(pos)
+            self._cut_points = [pt]
+            self._drag_mode = _DragMode.DRAW_CUT
+            self.update()
+            event.accept()
+            return
+
         if self._tool == ViewportTool.SELECT:
             px, py = self.pick_pixel(pos.x(), pos.y())
             hit = self._pick_topmost_segment(px, py)
@@ -651,7 +1057,7 @@ class ViewportWidget(QWidget):
                 if hit.id != self._selected_id:
                     self._selected_id = hit.id
                     self.segment_selected.emit(hit.id)
-                if hit.state == SegmentState.DRAFT:
+                if hit.state == SegmentState.DRAFT and hit.kind == SegmentKind.RECT:
                     self._drag_mode = _DragMode.MOVE_DRAFT
                     self._drag_start_view = pos
                     self._active_orig_rect = hit.bbox
@@ -665,8 +1071,23 @@ class ViewportWidget(QWidget):
             event.accept()
             return
 
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if not self.has_raster:
+            super().mouseDoubleClickEvent(event)
+            return
+        if event.button() == Qt.MouseButton.LeftButton and self._tool in {
+            ViewportTool.POLYGON,
+            ViewportTool.BEZIER,
+        }:
+            self.commit_active_shape()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
+        self._hover_view = pos
+        self._has_hover = True
         self._emit_cursor_sample(pos)
 
         if not self.has_raster:
@@ -691,6 +1112,46 @@ class ViewportWidget(QWidget):
                 pos.y(),
             )
             self.update()
+            event.accept()
+            return
+
+        if self._drag_mode == _DragMode.DRAW_ELLIPSE:
+            self._drag_cur_view = pos
+            self._preview_ellipse = self._compute_ellipse_from_view_drag(
+                self._drag_start_view.x(),
+                self._drag_start_view.y(),
+                pos.x(),
+                pos.y(),
+            )
+            self.update()
+            event.accept()
+            return
+
+        if self._drag_mode == _DragMode.DRAG_BEZIER_HANDLE and self._bezier_nodes:
+            node = self._bezier_nodes[-1]
+            hx, hy = self._clamped_canonical_point(pos)
+            ax, ay = node.anchor
+            node.out_handle = (hx, hy)
+            node.in_handle = (round(2.0 * ax - hx, 3), round(2.0 * ay - hy, 3))
+            self.update()
+            event.accept()
+            return
+
+        if self._drag_mode == _DragMode.DRAW_FREEHAND and self._freehand_points:
+            pt = self._clamped_canonical_point(pos)
+            lx, ly = self._freehand_points[-1]
+            if math.hypot(pt[0] - lx, pt[1] - ly) >= 0.75:
+                self._freehand_points.append(pt)
+                self.update()
+            event.accept()
+            return
+
+        if self._drag_mode == _DragMode.DRAW_CUT and self._cut_points:
+            pt = self._clamped_canonical_point(pos)
+            lx, ly = self._cut_points[-1]
+            if math.hypot(pt[0] - lx, pt[1] - ly) >= 0.75:
+                self._cut_points.append(pt)
+                self.update()
             event.accept()
             return
 
@@ -726,6 +1187,9 @@ class ViewportWidget(QWidget):
             event.accept()
             return
 
+        if self._poly_points or self._bezier_nodes:
+            self.update()
+
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
@@ -748,6 +1212,49 @@ class ViewportWidget(QWidget):
             self.update()
             if final_rect is not None:
                 self.rect_drawn.emit(final_rect)
+
+        elif mode == _DragMode.DRAW_ELLIPSE:
+            ellipse = self._compute_ellipse_from_view_drag(
+                self._drag_start_view.x(),
+                self._drag_start_view.y(),
+                pos.x(),
+                pos.y(),
+            )
+            self._preview_ellipse = None
+            self.update()
+            if ellipse is not None:
+                cx, cy, rx, ry = ellipse
+                self.shape_drawn.emit(
+                    SegmentKind.ELLIPSE,
+                    {"type": "ellipse", "cx": cx, "cy": cy, "rx": rx, "ry": ry},
+                )
+
+        elif mode == _DragMode.DRAG_BEZIER_HANDLE:
+            self.update()
+
+        elif mode == _DragMode.DRAW_FREEHAND:
+            pt = self._clamped_canonical_point(pos)
+            if not self._freehand_points or self._freehand_points[-1] != pt:
+                self._freehand_points.append(pt)
+            pts = list(self._freehand_points)
+            self._freehand_points.clear()
+            self.update()
+            if len(pts) >= 3:
+                self.shape_drawn.emit(
+                    SegmentKind.FREEHAND,
+                    {"type": "freehand", "points": [[x, y] for (x, y) in pts]},
+                )
+
+        elif mode == _DragMode.DRAW_CUT:
+            pt = self._clamped_canonical_point(pos)
+            if not self._cut_points or self._cut_points[-1] != pt:
+                self._cut_points.append(pt)
+            pts = list(self._cut_points)
+            self._cut_points.clear()
+            self.update()
+            if len(pts) >= 2 and self._selected_id:
+                self.cut_drawn.emit(self._selected_id, pts)
+
         elif mode in {
             _DragMode.MOVE_DRAFT,
             _DragMode.RESIZE_NW,
@@ -770,8 +1277,57 @@ class ViewportWidget(QWidget):
         self._sync_cursor()
         event.accept()
 
+    def commit_active_shape(self) -> bool:
+        """Close and emit an in-progress Polygon or Bézier contour."""
+        if self._tool == ViewportTool.POLYGON and len(self._poly_points) >= 3:
+            pts = [[x, y] for (x, y) in self._poly_points]
+            self._poly_points.clear()
+            self.update()
+            self.shape_drawn.emit(
+                SegmentKind.POLYGON,
+                {"type": "polygon", "points": pts},
+            )
+            return True
+
+        if self._tool == ViewportTool.BEZIER and len(self._bezier_nodes) >= 2:
+            commands = self._build_closed_bezier_commands(self._bezier_nodes)
+            self._bezier_nodes.clear()
+            self._drag_mode = _DragMode.NONE
+            self.update()
+            self.shape_drawn.emit(
+                SegmentKind.BEZIER,
+                {"type": "bezier", "commands": commands},
+            )
+            return True
+
+        return False
+
+    @staticmethod
+    def _build_closed_bezier_commands(nodes: list[_BezierNode]) -> list[list[Any]]:
+        commands: list[list[Any]] = [["M", nodes[0].anchor[0], nodes[0].anchor[1]]]
+        n = len(nodes)
+        for i in range(n):
+            cur_n = nodes[i]
+            nxt_n = nodes[(i + 1) % n]
+            commands.append(
+                [
+                    "C",
+                    cur_n.out_handle[0],
+                    cur_n.out_handle[1],
+                    nxt_n.in_handle[0],
+                    nxt_n.in_handle[1],
+                    nxt_n.anchor[0],
+                    nxt_n.anchor[1],
+                ]
+            )
+        commands.append(["Z"])
+        return commands
+
     def leaveEvent(self, event: QEvent) -> None:
+        self._has_hover = False
         self.cursor_info.emit(-1, -1, None)
+        if self._poly_points or self._bezier_nodes:
+            self.update()
         super().leaveEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
@@ -803,6 +1359,17 @@ class ViewportWidget(QWidget):
             event.accept()
             return
 
+        if key in {Qt.Key.Key_Return, Qt.Key.Key_Enter}:
+            if self.commit_active_shape():
+                event.accept()
+                return
+
+        if key == Qt.Key.Key_Escape:
+            if self._has_active_vector_preview() or self._drag_mode != _DragMode.NONE:
+                self.cancel_active_drawing()
+                event.accept()
+                return
+
         if key == Qt.Key.Key_0:
             self.zoom_to_fit()
             event.accept()
@@ -811,12 +1378,21 @@ class ViewportWidget(QWidget):
             self.zoom_to_actual()
             event.accept()
             return
-        if key == Qt.Key.Key_V:
-            self.set_tool(ViewportTool.SELECT)
-            event.accept()
-            return
-        if key == Qt.Key.Key_M:
-            self.set_tool(ViewportTool.RECT)
+
+        tool_key_map = {
+            Qt.Key.Key_V: ViewportTool.SELECT,
+            Qt.Key.Key_M: ViewportTool.RECT,
+            Qt.Key.Key_E: ViewportTool.ELLIPSE,
+            Qt.Key.Key_P: ViewportTool.POLYGON,
+            Qt.Key.Key_B: ViewportTool.BEZIER,
+            Qt.Key.Key_L: ViewportTool.FREEHAND,
+            Qt.Key.Key_C: ViewportTool.CUT,
+        }
+        if key in tool_key_map and not (
+            event.modifiers()
+            & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
+        ):
+            self.set_tool(tool_key_map[key])
             event.accept()
             return
 
@@ -859,11 +1435,22 @@ class ViewportWidget(QWidget):
 
     def dropEvent(self, event: QDropEvent) -> None:
         path = self._extract_drop_path(event)
-        if path is not None:
-            event.acceptProposedAction()
-            self.file_dropped.emit(path)
-        else:
+        if path is None:
             event.ignore()
+            return
+        event.acceptProposedAction()
+        if self.has_raster and path.lower().endswith(".png"):
+            pos = event.position()
+            px, py = self.pick_pixel(pos.x(), pos.y())
+            hit = self._pick_topmost_segment_bbox(px, py)
+            if hit is not None:
+                if hit.id != self._selected_id:
+                    self._selected_id = hit.id
+                    self.segment_selected.emit(hit.id)
+                    self.update()
+                self.file_dropped_on_segment.emit(hit.id, path)
+                return
+        self.file_dropped.emit(path)
 
     @staticmethod
     def _extract_drop_path(event: QDragEnterEvent | QDropEvent) -> str | None:
@@ -903,12 +1490,66 @@ class ViewportWidget(QWidget):
                 return seg
         return None
 
-    def _pick_topmost_segment(self, px: int, py: int) -> SegmentRecord | None:
+    def _pick_topmost_segment_bbox(self, px: int, py: int) -> SegmentRecord | None:
         hits = [s for s in self._segments if s.bbox.contains_point(px, py)]
         if not hits:
             return None
         hits.sort(key=lambda s: (s.z, s.id))
         return hits[-1]
+
+    def _pick_topmost_segment(self, px: int, py: int) -> SegmentRecord | None:
+        candidates = [s for s in self._segments if s.bbox.contains_point(px, py)]
+        if not candidates:
+            return None
+        candidates.sort(key=lambda s: (s.z, s.id), reverse=True)
+        for seg in candidates:
+            mask = self._masks.get(seg.id)
+            if mask is not None and mask.shape == (seg.bbox.h, seg.bbox.w):
+                ly = py - seg.bbox.y
+                lx = px - seg.bbox.x
+                if mask[ly, lx] == 0:
+                    continue
+            return seg
+        return candidates[0]
+
+    def _recompute_overlaps(self) -> None:
+        self._overlap_rects.clear()
+        n = len(self._segments)
+        if n < 2:
+            return
+        for i in range(n):
+            sa = self._segments[i]
+            ra = sa.bbox
+            for j in range(i + 1, n):
+                sb = self._segments[j]
+                rb = sb.bbox
+                ix0 = max(ra.x, rb.x)
+                iy0 = max(ra.y, rb.y)
+                ix1 = min(ra.x2, rb.x2)
+                iy1 = min(ra.y2, rb.y2)
+                if ix1 <= ix0 or iy1 <= iy0:
+                    continue
+                ma = self._masks.get(sa.id)
+                mb = self._masks.get(sb.id)
+                if (
+                    ma is not None
+                    and mb is not None
+                    and ma.shape == (ra.h, ra.w)
+                    and mb.shape == (rb.h, rb.w)
+                ):
+                    sub_a = ma[iy0 - ra.y : iy1 - ra.y, ix0 - ra.x : ix1 - ra.x] > 0
+                    sub_b = mb[iy0 - rb.y : iy1 - rb.y, ix0 - rb.x : ix1 - rb.x] > 0
+                    ov = sub_a & sub_b
+                    if not np.any(ov):
+                        continue
+                    ys, xs = np.nonzero(ov)
+                    ox0 = ix0 + int(xs.min())
+                    ox1 = ix0 + int(xs.max()) + 1
+                    oy0 = iy0 + int(ys.min())
+                    oy1 = iy0 + int(ys.max()) + 1
+                    self._overlap_rects.append(RectI(ox0, oy0, ox1 - ox0, oy1 - oy0))
+                else:
+                    self._overlap_rects.append(RectI(ix0, iy0, ix1 - ix0, iy1 - iy0))
 
     def _hit_test_handles(self, pos: QPointF, rect: RectI) -> _DragMode:
         rv = self.canonical_rect_to_view(rect)
@@ -978,7 +1619,14 @@ class ViewportWidget(QWidget):
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
         elif self._space_held or self._tool == ViewportTool.PAN:
             self.setCursor(Qt.CursorShape.OpenHandCursor)
-        elif self._tool == ViewportTool.RECT:
+        elif self._tool in {
+            ViewportTool.RECT,
+            ViewportTool.ELLIPSE,
+            ViewportTool.POLYGON,
+            ViewportTool.BEZIER,
+            ViewportTool.FREEHAND,
+            ViewportTool.CUT,
+        }:
             self.setCursor(Qt.CursorShape.CrossCursor)
         else:
             self.setCursor(Qt.CursorShape.ArrowCursor)

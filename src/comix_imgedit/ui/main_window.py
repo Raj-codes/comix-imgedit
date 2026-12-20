@@ -1,9 +1,10 @@
-"""Main application window with 3-region neutral dark theme layout and async export."""
+"""Main application window with 3-region neutral dark theme layout and Phase 2 workflows."""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
@@ -32,16 +33,20 @@ from PySide6.QtWidgets import (
 from comix_imgedit.app.document import DocumentController
 from comix_imgedit.app.krita import PieceFileWatcher, detect_krita_path, launch_krita
 from comix_imgedit.contracts import (
+    BatchImportReport,
     CanonicalRaster,
     CodecProtocol,
     ComixError,
+    CoverageReport,
     EngineProtocol,
     ErrorCode,
     ProjectStoreProtocol,
     RectI,
+    SegmentKind,
     SegmentRecord,
     SegmentState,
 )
+from comix_imgedit.ui.dialogs import BatchSummaryDialog, ReconstructionDialog
 from comix_imgedit.ui.inspector import InspectorWidget
 from comix_imgedit.ui.replace_review import ReplaceReviewDialog
 from comix_imgedit.ui.viewport import SUPPORTED_DROP_EXTS, ViewportTool, ViewportWidget
@@ -57,8 +62,15 @@ ERROR_ACTION_HINTS: dict[ErrorCode, str] = {
     ErrorCode.E_UNKNOWN_ID: "Select an existing segment in the right inspector first.",
     ErrorCode.E_CORRUPT_FILE: "Verify the file finished saving and is an intact PNG or JPEG.",
     ErrorCode.E_BIT_DEPTH: "Save as 8-bit RGBA PNG in your editor to preserve exact values.",
+    ErrorCode.E_PROFILE_MISMATCH: "Export replacement PNG with matching sRGB / ICC profile.",
     ErrorCode.E_INVALID_GEOMETRY: (
-        "Enter positive integer X, Y, W, H coordinates completely inside the canvas bounds."
+        "Enter positive coordinates inside the canvas bounds (or draw a non-empty shape)."
+    ),
+    ErrorCode.E_INCOMPLETE_COVERAGE: (
+        "Provide missing piece PNGs or enable 'Allow incomplete' in the Reconstruction dialog."
+    ),
+    ErrorCode.E_SCHEMA_VERSION: (
+        "Upgrade Comix ImgEdit to open projects saved with a newer manifest schema."
     ),
 }
 
@@ -70,6 +82,10 @@ QMainWindow, QWidget#centralRoot {
 QFrame#topToolbar {
     background: #202228;
     border-bottom: 1px solid #2e323b;
+}
+QFrame#secondaryToolbar {
+    background: #1b1d22;
+    border-bottom: 1px solid #2a2e37;
 }
 QFrame#leftToolRail {
     background: #1d1f24;
@@ -101,6 +117,19 @@ QPushButton:checked {
     background: #2563eb;
     color: #ffffff;
     border-color: #3b82f6;
+}
+QFrame#secondaryToolbar QPushButton {
+    background: #24272f;
+    padding: 4px 10px;
+    font-size: 11px;
+}
+QFrame#secondaryToolbar QPushButton:hover:enabled {
+    background: #2f333e;
+}
+QFrame#leftToolRail QPushButton {
+    padding: 5px 8px;
+    font-size: 11px;
+    text-align: left;
 }
 QPushButton#primaryOpenBtn {
     background: #2563eb;
@@ -290,7 +319,7 @@ class _AsyncPngExportTask(QRunnable):
 
 
 class MainWindow(QMainWindow):
-    """Phase 1 Comix ImgEdit desktop window."""
+    """Comix ImgEdit desktop window supporting Phase 1 & Phase 2 workflows."""
 
     export_completed = Signal(str)
 
@@ -310,7 +339,7 @@ class MainWindow(QMainWindow):
             self.controller = DocumentController(engine=engine, codec=codec, store=store)
 
         self.setWindowTitle("Comix ImgEdit")
-        self.resize(1240, 780)
+        self.resize(1280, 800)
         self.setAcceptDrops(True)
         self.setStyleSheet(DARK_STYLESHEET)
 
@@ -320,6 +349,8 @@ class MainWindow(QMainWindow):
         self._active_export_tasks: list[_AsyncPngExportTask] = []
         self._piece_watchers: dict[str, PieceFileWatcher] = {}
         self.last_replace_dialog: ReplaceReviewDialog | None = None
+        self.last_batch_dialog: BatchSummaryDialog | None = None
+        self.last_reconstruction_dialog: ReconstructionDialog | None = None
 
         self._build_ui()
         self._build_shortcuts()
@@ -336,7 +367,7 @@ class MainWindow(QMainWindow):
         root_col.setContentsMargins(0, 0, 0, 0)
         root_col.setSpacing(0)
 
-        # 1. Top workflow bar
+        # 1a. Primary workflow bar
         top_bar = QFrame()
         top_bar.setObjectName("topToolbar")
         top_layout = QHBoxLayout(top_bar)
@@ -375,6 +406,47 @@ class MainWindow(QMainWindow):
 
         root_col.addWidget(top_bar)
 
+        # 1b. Compact secondary project / batch / rebuild bar
+        sec_bar = QFrame()
+        sec_bar.setObjectName("secondaryToolbar")
+        sec_layout = QHBoxLayout(sec_bar)
+        sec_layout.setContentsMargins(12, 5, 12, 5)
+        sec_layout.setSpacing(6)
+
+        proj_lbl = QLabel("PROJECT & BATCH")
+        proj_lbl.setStyleSheet(
+            "color: #8b92a0; font-size: 10px; font-weight: 700; letter-spacing: 0.5px; "
+            "padding-right: 4px;"
+        )
+        sec_layout.addWidget(proj_lbl)
+
+        self.save_project_btn = QPushButton("Save .cxproj")
+        self.open_project_btn = QPushButton("Open .cxproj")
+        self.export_bundle_btn = QPushButton("Export .cxpz")
+        self.export_all_btn = QPushButton("Export all")
+        self.import_folder_btn = QPushButton("Import folder")
+        self.rebuild_btn = QPushButton("Rebuild")
+
+        self.save_project_btn.clicked.connect(self._on_save_project_clicked)
+        self.open_project_btn.clicked.connect(self._on_open_project_clicked)
+        self.export_bundle_btn.clicked.connect(self._on_export_bundle_clicked)
+        self.export_all_btn.clicked.connect(self._on_export_all_clicked)
+        self.import_folder_btn.clicked.connect(self._on_import_folder_clicked)
+        self.rebuild_btn.clicked.connect(self._on_rebuild_clicked)
+
+        for sbtn in (
+            self.save_project_btn,
+            self.open_project_btn,
+            self.export_bundle_btn,
+            self.export_all_btn,
+            self.import_folder_btn,
+            self.rebuild_btn,
+        ):
+            sec_layout.addWidget(sbtn)
+
+        sec_layout.addStretch(1)
+        root_col.addWidget(sec_bar)
+
         # Inline error banner + toast
         self.error_banner = ErrorBannerWidget()
         self.error_banner.dismissed.connect(self.inspector_clear_error_safe)
@@ -391,10 +463,10 @@ class MainWindow(QMainWindow):
         # Left tool rail
         rail = QFrame()
         rail.setObjectName("leftToolRail")
-        rail.setFixedWidth(96)
+        rail.setFixedWidth(108)
         rail_layout = QVBoxLayout(rail)
         rail_layout.setContentsMargins(8, 12, 8, 12)
-        rail_layout.setSpacing(6)
+        rail_layout.setSpacing(5)
 
         tools_hdr = QLabel("TOOLS")
         tools_hdr.setStyleSheet(
@@ -406,20 +478,31 @@ class MainWindow(QMainWindow):
         self.tool_group.setExclusive(True)
 
         self.select_tool_btn = QPushButton("Select (V)")
-        self.select_tool_btn.setCheckable(True)
         self.rect_tool_btn = QPushButton("Rect (M)")
-        self.rect_tool_btn.setCheckable(True)
-        self.rect_tool_btn.setChecked(True)
         self.pan_tool_btn = QPushButton("Pan")
-        self.pan_tool_btn.setCheckable(True)
+        self.ellipse_tool_btn = QPushButton("Ellipse (E)")
+        self.polygon_tool_btn = QPushButton("Polygon (P)")
+        self.bezier_tool_btn = QPushButton("Bézier (B)")
+        self.freehand_tool_btn = QPushButton("Freehand (L)")
+        self.cut_tool_btn = QPushButton("Cut (C)")
 
-        self.tool_group.addButton(self.select_tool_btn)
-        self.tool_group.addButton(self.rect_tool_btn)
-        self.tool_group.addButton(self.pan_tool_btn)
+        self._tool_button_map: dict[ViewportTool, QPushButton] = {
+            ViewportTool.SELECT: self.select_tool_btn,
+            ViewportTool.RECT: self.rect_tool_btn,
+            ViewportTool.PAN: self.pan_tool_btn,
+            ViewportTool.ELLIPSE: self.ellipse_tool_btn,
+            ViewportTool.POLYGON: self.polygon_tool_btn,
+            ViewportTool.BEZIER: self.bezier_tool_btn,
+            ViewportTool.FREEHAND: self.freehand_tool_btn,
+            ViewportTool.CUT: self.cut_tool_btn,
+        }
 
-        self.select_tool_btn.clicked.connect(lambda: self.set_active_tool(ViewportTool.SELECT))
-        self.rect_tool_btn.clicked.connect(lambda: self.set_active_tool(ViewportTool.RECT))
-        self.pan_tool_btn.clicked.connect(lambda: self.set_active_tool(ViewportTool.PAN))
+        for tool_enum, t_btn in self._tool_button_map.items():
+            t_btn.setCheckable(True)
+            self.tool_group.addButton(t_btn)
+            t_btn.clicked.connect(lambda _checked=False, te=tool_enum: self.set_active_tool(te))
+
+        self.rect_tool_btn.setChecked(True)
 
         rail_layout.addWidget(self.select_tool_btn)
         rail_layout.addWidget(self.rect_tool_btn)
@@ -430,13 +513,23 @@ class MainWindow(QMainWindow):
         sep.setStyleSheet("color: #2e323b;")
         rail_layout.addWidget(sep)
 
-        self.phase2_stub_buttons: dict[str, QPushButton] = {}
-        for stub_name in ("Ellipse", "Polygon", "Bezier", "Freehand", "Cut"):
-            s_btn = QPushButton(stub_name)
-            s_btn.setEnabled(False)
-            s_btn.setToolTip(f"{stub_name} tool — planned for Phase 2")
-            rail_layout.addWidget(s_btn)
-            self.phase2_stub_buttons[stub_name.lower()] = s_btn
+        for v_btn in (
+            self.ellipse_tool_btn,
+            self.polygon_tool_btn,
+            self.bezier_tool_btn,
+            self.freehand_tool_btn,
+            self.cut_tool_btn,
+        ):
+            rail_layout.addWidget(v_btn)
+
+        # Keep compatibility mapping for any callers referencing phase2_stub_buttons
+        self.phase2_stub_buttons: dict[str, QPushButton] = {
+            "ellipse": self.ellipse_tool_btn,
+            "polygon": self.polygon_tool_btn,
+            "bezier": self.bezier_tool_btn,
+            "freehand": self.freehand_tool_btn,
+            "cut": self.cut_tool_btn,
+        }
 
         rail_layout.addStretch(1)
         body_row.addWidget(rail)
@@ -464,7 +557,7 @@ class MainWindow(QMainWindow):
         title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         title_lbl.setStyleSheet("color: #f3f4f6; font-size: 22px; font-weight: 700;")
 
-        sub_lbl = QLabel("Drop a PNG or JPEG image here, or open a file to begin.")
+        sub_lbl = QLabel("Drop a PNG or JPEG image here, or open an image / .cxproj to begin.")
         sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         sub_lbl.setStyleSheet("color: #9ca3af; font-size: 13px;")
 
@@ -483,8 +576,12 @@ class MainWindow(QMainWindow):
         self.viewport.zoom_changed.connect(self._on_viewport_zoom_changed)
         self.viewport.rect_drawn.connect(self._on_viewport_rect_drawn)
         self.viewport.rect_modified.connect(self._on_viewport_rect_modified)
+        self.viewport.shape_drawn.connect(self._on_viewport_shape_drawn)
+        self.viewport.cut_drawn.connect(self._on_viewport_cut_drawn)
         self.viewport.segment_selected.connect(self._on_segment_selected)
         self.viewport.file_dropped.connect(self.handle_dropped_file)
+        self.viewport.file_dropped_on_segment.connect(self._on_file_dropped_on_segment)
+        self.viewport.tool_changed.connect(self._sync_tool_buttons)
 
         self.center_stack.addWidget(self.empty_state_widget)
         self.center_stack.addWidget(self.viewport)
@@ -500,13 +597,14 @@ class MainWindow(QMainWindow):
         self.inspector.rect_committed.connect(self._on_inspector_rect_committed)
         self.inspector.duplicate_requested.connect(self._on_inspector_duplicate_requested)
         self.inspector.segment_selected.connect(self._on_segment_selected)
+        self.inspector.z_order_changed.connect(self._on_inspector_z_order_changed)
         insp_layout.addWidget(self.inspector)
         body_row.addWidget(inspector_frame)
 
         root_col.addLayout(body_row, stretch=1)
         self.setCentralWidget(central)
 
-        # 3. Status bar
+        # 3. Status bar (#b8bcc6 on #1d1f24)
         status = QStatusBar(self)
         status.setSizeGripEnabled(False)
         self.cursor_label = QLabel("Cursor: (—, —)")
@@ -524,7 +622,7 @@ class MainWindow(QMainWindow):
             self.canvas_size_label,
             self.format_label,
         ):
-            lbl.setStyleSheet("padding: 0 8px;")
+            lbl.setStyleSheet("color: #b8bcc6; padding: 0 8px;")
             status.addWidget(lbl)
         status.addPermanentWidget(self.progress_label)
         self.setStatusBar(status)
@@ -533,16 +631,24 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence.StandardKey.Undo, self, activated=self.perform_undo)
         QShortcut(QKeySequence.StandardKey.Redo, self, activated=self.perform_redo)
         QShortcut(QKeySequence("Ctrl+Y"), self, activated=self.perform_redo)
-        QShortcut(
-            QKeySequence("V"),
-            self,
-            activated=lambda: self.set_active_tool(ViewportTool.SELECT),
-        )
-        QShortcut(
-            QKeySequence("M"),
-            self,
-            activated=lambda: self.set_active_tool(ViewportTool.RECT),
-        )
+
+        shortcut_map = {
+            "V": ViewportTool.SELECT,
+            "M": ViewportTool.RECT,
+            "E": ViewportTool.ELLIPSE,
+            "P": ViewportTool.POLYGON,
+            "B": ViewportTool.BEZIER,
+            "L": ViewportTool.FREEHAND,
+            "C": ViewportTool.CUT,
+        }
+        self._tool_shortcuts: dict[str, QShortcut] = {}
+        for key_str, tool_enum in shortcut_map.items():
+            sc = QShortcut(
+                QKeySequence(key_str),
+                self,
+                activated=lambda te=tool_enum: self.set_active_tool(te),
+            )
+            self._tool_shortcuts[key_str] = sc
 
     def inspector_clear_error_safe(self) -> None:
         if hasattr(self, "inspector"):
@@ -551,9 +657,12 @@ class MainWindow(QMainWindow):
     def set_active_tool(self, tool: ViewportTool | str) -> None:
         t = ViewportTool(tool)
         self.viewport.set_tool(t)
-        self.select_tool_btn.setChecked(t == ViewportTool.SELECT)
-        self.rect_tool_btn.setChecked(t == ViewportTool.RECT)
-        self.pan_tool_btn.setChecked(t == ViewportTool.PAN)
+        self._sync_tool_buttons(t)
+
+    def _sync_tool_buttons(self, tool: ViewportTool | str) -> None:
+        t = ViewportTool(tool)
+        for te, btn in self._tool_button_map.items():
+            btn.setChecked(te == t)
 
     def show_error(self, message: str, code: ErrorCode | None = None) -> None:
         full_msg = message
@@ -591,9 +700,6 @@ class MainWindow(QMainWindow):
                 confirm_16bit_downconvert=confirm_16bit_downconvert,
             )
         except ComixError as err:
-            if err.code == ErrorCode.E_BIT_DEPTH and not confirm_16bit_downconvert:
-                self.show_comix_error(err)
-                return False
             self.show_comix_error(err)
             return False
 
@@ -622,6 +728,183 @@ class MainWindow(QMainWindow):
         self._refresh_action_states()
         return True
 
+    def open_project_path(self, project_dir: Path | str) -> bool:
+        """Open a .cxproj folder (or .cxpz archive) and switch to viewport."""
+        self.dismiss_error()
+        self._clear_piece_watchers()
+        proj = Path(project_dir)
+        try:
+            manifest = self.controller.open_project(proj)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return False
+
+        assert self.controller.composite_raster is not None
+        self._selected_id = manifest.segments[-1].id if manifest.segments else None
+        self.center_stack.setCurrentWidget(self.viewport)
+        self.viewport.set_raster(self.controller.composite_raster, fit=True)
+        self.inspector.set_document_open(True)
+        self._sync_segments_ui()
+
+        cw, ch = manifest.canvas.width, manifest.canvas.height
+        self.canvas_size_label.setText(f"Canvas: {cw}×{ch}")
+        if self.controller.reconstruction_mode:
+            self.format_label.setText("RGBA8 / Reconstruction mode")
+            rep = self.controller.last_coverage_report
+            if rep is not None and not rep.is_complete:
+                self.show_error(
+                    f"Opened project without base.png ({rep.missing_pixels:,} missing px).",
+                    ErrorCode.E_INCOMPLETE_COVERAGE,
+                )
+            else:
+                self.toast.show_toast(f"Opened {proj.name} in reconstruction mode")
+        else:
+            has_icc = (
+                self.controller.base_raster is not None
+                and self.controller.base_raster.icc_profile is not None
+            )
+            self.format_label.setText(
+                "RGBA8 / sRGB · ICC embedded" if has_icc else "RGBA8 / sRGB"
+            )
+            self.toast.show_toast(f"Opened project {proj.name}")
+
+        self.setWindowTitle(f"Comix ImgEdit — {proj.name}")
+        self._refresh_action_states()
+        return True
+
+    def save_project_to(self, project_dir: Path | str | None = None) -> Path | None:
+        self.dismiss_error()
+        try:
+            saved_dir = self.controller.save_project(project_dir)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return None
+        self.toast.show_toast(f"Saved project to {saved_dir.name}")
+        self._refresh_action_states()
+        return saved_dir
+
+    def export_bundle_to(self, bundle_path: Path | str) -> Path | None:
+        self.dismiss_error()
+        try:
+            out = self.controller.export_bundle(bundle_path)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return None
+        self.toast.show_toast(f"Exported bundle {out.name}")
+        return out
+
+    def export_all_to(self, out_dir: Path | str | None = None) -> list[Path] | None:
+        self.dismiss_error()
+        try:
+            paths = self.controller.export_all(out_dir=out_dir)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return None
+        self._sync_segments_ui()
+        self._refresh_action_states()
+        self.toast.show_toast(f"Exported {len(paths)} file(s)")
+        return paths
+
+    def import_batch_folder(
+        self,
+        folder_path: Path | str,
+        *,
+        modal: bool = True,
+    ) -> BatchSummaryDialog | BatchImportReport | None:
+        self.dismiss_error()
+        try:
+            report = self.controller.import_folder(folder_path)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return None
+
+        if self.controller.composite_raster is not None:
+            self.viewport.set_raster(self.controller.composite_raster, fit=False)
+        self._sync_segments_ui()
+        self._refresh_action_states()
+
+        dlg = BatchSummaryDialog(report, parent=self)
+        self.last_batch_dialog = dlg
+        if modal:
+            dlg.exec()
+            return report
+        dlg.show()
+        return dlg
+
+    def build_reconstruction_dialog(
+        self,
+        report: CoverageReport | None = None,
+        *,
+        default_out_path: Path | None = None,
+    ) -> ReconstructionDialog | None:
+        """Build a connected ReconstructionDialog (handling E_INCOMPLETE_COVERAGE via banner)."""
+        resolved_report = report
+        if resolved_report is None:
+            try:
+                _canvas, resolved_report = self.controller.rebuild_from_pieces(
+                    allow_incomplete=False
+                )
+                self.dismiss_error()
+            except ComixError as err:
+                if err.code == ErrorCode.E_INCOMPLETE_COVERAGE:
+                    self.show_comix_error(err)
+                    _canvas, resolved_report = self.controller.rebuild_from_pieces(
+                        allow_incomplete=True
+                    )
+                else:
+                    self.show_comix_error(err)
+                    return None
+
+        def _do_export(allow_inc: bool) -> Path | bool | None:
+            out_path = default_out_path
+            if out_path is None:
+                chosen, _ = QFileDialog.getSaveFileName(
+                    self,
+                    "Export Rebuilt Canvas PNG",
+                    "rebuilt.png",
+                    "PNG Image (*.png)",
+                )
+                if not chosen:
+                    return False
+                out_path = Path(chosen)
+            try:
+                rebuilt_arr, _rep = self.controller.rebuild_from_pieces(
+                    allow_incomplete=allow_inc
+                )
+                self.controller.codec.save_png(
+                    rebuilt_arr,
+                    out_path,
+                    icc_profile=self.controller._current_icc_profile(),
+                )
+            except ComixError as exc:
+                self.show_comix_error(exc)
+                return False
+            self.toast.show_toast(f"Exported rebuilt PNG to {out_path.name}")
+            return out_path
+
+        dlg = ReconstructionDialog(
+            resolved_report,
+            export_callback=_do_export,
+            parent=self,
+        )
+        self.last_reconstruction_dialog = dlg
+        return dlg
+
+    def trigger_rebuild(
+        self,
+        *,
+        modal: bool = True,
+        default_out_path: Path | None = None,
+    ) -> ReconstructionDialog | bool | None:
+        dlg = self.build_reconstruction_dialog(default_out_path=default_out_path)
+        if dlg is None:
+            return False if modal else None
+        if modal:
+            code = dlg.exec()
+            return code == int(QDialog.DialogCode.Accepted)
+        dlg.show()
+        return dlg
+
     def add_rect_segment(self, rect: RectI, name: str | None = None) -> SegmentRecord | None:
         self.dismiss_error()
         try:
@@ -629,6 +912,57 @@ class MainWindow(QMainWindow):
         except ComixError as err:
             self.show_comix_error(err, also_inspector=True)
             return None
+        self._selected_id = seg.id
+        self._sync_segments_ui()
+        self._refresh_action_states()
+        return seg
+
+    def add_vector_segment(
+        self,
+        kind: SegmentKind | str,
+        geometry: dict[str, Any] | None,
+        mask_full: np.ndarray | None = None,
+        name: str | None = None,
+    ) -> SegmentRecord | None:
+        self.dismiss_error()
+        try:
+            seg = self.controller.add_vector_segment(
+                kind, geometry, mask_full=mask_full, name=name
+            )
+        except ComixError as err:
+            self.show_comix_error(err, also_inspector=True)
+            return None
+        self._selected_id = seg.id
+        self._sync_segments_ui()
+        self._refresh_action_states()
+        return seg
+
+    def cut_segment(
+        self,
+        seg_id: str,
+        polyline: list[tuple[float, float]] | list[list[float]],
+    ) -> tuple[SegmentRecord, SegmentRecord] | None:
+        self.dismiss_error()
+        try:
+            seg_a, seg_b = self.controller.cut_segment(seg_id, polyline)
+        except ComixError as err:
+            self.show_comix_error(err, also_inspector=True)
+            return None
+        self._selected_id = seg_b.id
+        self._sync_segments_ui()
+        self._refresh_action_states()
+        self.toast.show_toast(f"Split {seg_id} into {seg_a.id} and {seg_b.id}")
+        return seg_a, seg_b
+
+    def move_segment_z(self, seg_id: str, delta: int) -> SegmentRecord | None:
+        self.dismiss_error()
+        try:
+            seg = self.controller.move_segment_z(seg_id, delta)
+        except ComixError as err:
+            self.show_comix_error(err, also_inspector=True)
+            return None
+        if self.controller.composite_raster is not None:
+            self.viewport.update_region(seg.export_rect, self.controller.composite_raster)
         self._selected_id = seg.id
         self._sync_segments_ui()
         self._refresh_action_states()
@@ -709,6 +1043,14 @@ class MainWindow(QMainWindow):
 
     def refresh(self) -> None:
         """Synchronize viewport overlays, inspector state, and toolbar actions."""
+        if self.controller.is_open and self.controller.composite_raster is not None:
+            if not self.viewport.has_raster or self.viewport.canvas_size != (
+                self.controller.composite_raster.shape[1],
+                self.controller.composite_raster.shape[0],
+            ):
+                self.center_stack.setCurrentWidget(self.viewport)
+                self.viewport.set_raster(self.controller.composite_raster, fit=True)
+            self.inspector.set_document_open(True)
         self._sync_segments_ui()
         self._refresh_action_states()
 
@@ -743,11 +1085,10 @@ class MainWindow(QMainWindow):
         """Encode composite PNG on QThreadPool without blocking the Qt UI thread."""
         if not self.controller.is_open or self.controller.composite_raster is None:
             return
-        assert self.controller.base_raster is not None
         self.dismiss_error()
         target = Path(out_path)
         snapshot = self.controller.composite_raster.copy()
-        icc = self.controller.base_raster.icc_profile
+        icc = self.controller._current_icc_profile()
 
         task = _AsyncPngExportTask(
             codec=self.controller.codec,
@@ -822,6 +1163,12 @@ class MainWindow(QMainWindow):
         else:
             self.open_image_path(path)
 
+    def _on_file_dropped_on_segment(self, seg_id: str, local_path: str) -> None:
+        self._selected_id = seg_id
+        self._sync_segments_ui()
+        self._refresh_action_states()
+        self.trigger_replace_dialog(Path(local_path), seg_id=seg_id, modal=True)
+
     # --- Internal UI callbacks ---
 
     def _apply_verified_replacement(
@@ -865,6 +1212,52 @@ class MainWindow(QMainWindow):
                     self.open_image_path(file_path, confirm_16bit_downconvert=True)
                 return
         self.open_image_path(file_path)
+
+    def _on_save_project_clicked(self) -> None:
+        if not self.controller.is_open:
+            return
+        chosen = QFileDialog.getExistingDirectory(self, "Save Project Folder (.cxproj)")
+        if chosen:
+            target = Path(chosen)
+            if not target.name.endswith(".cxproj"):
+                target = target / "project.cxproj"
+            self.save_project_to(target)
+
+    def _on_open_project_clicked(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "Open Project Folder (.cxproj)")
+        if chosen:
+            self.open_project_path(chosen)
+
+    def _on_export_bundle_clicked(self) -> None:
+        if not self.controller.is_open:
+            return
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Project Bundle (.cxpz)",
+            "project.cxpz",
+            "Comix Bundle (*.cxpz)",
+        )
+        if file_path:
+            self.export_bundle_to(file_path)
+
+    def _on_export_all_clicked(self) -> None:
+        if not self.controller.is_open:
+            return
+        chosen = QFileDialog.getExistingDirectory(self, "Export All Pieces to Folder")
+        if chosen:
+            self.export_all_to(chosen)
+
+    def _on_import_folder_clicked(self) -> None:
+        if not self.controller.is_open:
+            return
+        chosen = QFileDialog.getExistingDirectory(self, "Import Edited Pieces from Folder")
+        if chosen:
+            self.import_batch_folder(chosen, modal=True)
+
+    def _on_rebuild_clicked(self) -> None:
+        if not self.controller.is_open:
+            return
+        self.trigger_rebuild(modal=True)
 
     def _on_export_piece_clicked(self) -> None:
         if not self._selected_id:
@@ -968,6 +1361,20 @@ class MainWindow(QMainWindow):
     def _on_viewport_rect_drawn(self, rect: RectI) -> None:
         self.add_rect_segment(rect)
 
+    def _on_viewport_shape_drawn(
+        self,
+        kind: SegmentKind,
+        geometry: dict[str, Any],
+    ) -> None:
+        self.add_vector_segment(kind, geometry)
+
+    def _on_viewport_cut_drawn(
+        self,
+        seg_id: str,
+        polyline: list[tuple[float, float]],
+    ) -> None:
+        self.cut_segment(seg_id, polyline)
+
     def _on_viewport_rect_modified(self, seg_id: str, new_rect: RectI) -> None:
         self.dismiss_error()
         try:
@@ -1004,6 +1411,9 @@ class MainWindow(QMainWindow):
         self._refresh_action_states()
         self.toast.show_toast(f"Duplicated {seg_id} as draft {dup.id}")
 
+    def _on_inspector_z_order_changed(self, seg_id: str, delta: int) -> None:
+        self.move_segment_z(seg_id, delta)
+
     def _on_segment_selected(self, seg_id: str) -> None:
         self._selected_id = seg_id or None
         self.inspector.clear_inline_error()
@@ -1012,7 +1422,7 @@ class MainWindow(QMainWindow):
 
     def _sync_segments_ui(self) -> None:
         if not self.controller.is_open or self.controller.manifest is None:
-            self.viewport.set_segments([], None)
+            self.viewport.set_segments([], None, masks={})
             self.inspector.refresh_segments([], selected_id=None, thumbnails={})
             return
 
@@ -1021,18 +1431,31 @@ class MainWindow(QMainWindow):
         for s in segs:
             thumbs[s.id] = self.controller.extract_segment_current_patch(s.id)
 
-        self.viewport.set_segments(segs, self._selected_id)
+        self.viewport.set_segments(segs, self._selected_id, masks=self.controller.masks)
         self.inspector.refresh_segments(segs, selected_id=self._selected_id, thumbnails=thumbs)
 
     def _refresh_action_states(self) -> None:
         is_open = self.controller.is_open
         has_sel = is_open and (self._selected_id is not None)
+        has_segs = bool(
+            is_open
+            and self.controller.manifest is not None
+            and len(self.controller.manifest.segments) > 0
+        )
+
         self.export_piece_btn.setEnabled(has_sel)
         self.krita_btn.setEnabled(has_sel)
         self.replace_btn.setEnabled(has_sel)
         self.export_image_btn.setEnabled(is_open and not self._export_in_flight)
         self.undo_btn.setEnabled(is_open and self.controller.undo_stack.can_undo)
         self.redo_btn.setEnabled(is_open and self.controller.undo_stack.can_redo)
+
+        self.save_project_btn.setEnabled(is_open)
+        self.open_project_btn.setEnabled(True)
+        self.export_bundle_btn.setEnabled(is_open)
+        self.export_all_btn.setEnabled(has_segs)
+        self.import_folder_btn.setEnabled(has_segs)
+        self.rebuild_btn.setEnabled(has_segs)
 
     def _clear_piece_watchers(self) -> None:
         for w in self._piece_watchers.values():
