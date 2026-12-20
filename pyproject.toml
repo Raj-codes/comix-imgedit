@@ -14,6 +14,7 @@ dependencies = [
     "Pillow>=10.4",
     "pypng>=0.20220715.0",
     "jsonschema>=4.22",
+    "mcp>=2.0",
 ]
 
 [project.optional-dependencies]
@@ -28,6 +29,7 @@ dev = [
 [project.scripts]
 comix-imgedit = "comix_imgedit.__main__:main"
 comix-fix = "comix_imgedit.__main__:main"
+comix-fix-mcp = "comix_imgedit.mcp_server:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

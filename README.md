@@ -46,6 +46,8 @@ $env:QT_QPA_PLATFORM = "offscreen"
 
 ## Documentation
 
+- User & Krita guide: [howtouse.md](howtouse.md)
+- MCP server guide for AI agents: [mcp-notes.md](mcp-notes.md)
 - Manifest format v1: [docs/manifest-v1.md](docs/manifest-v1.md) · JSON Schema: [docs/schema/manifest.v1.schema.json](docs/schema/manifest.v1.schema.json)
 - Decisions & invariants: [docs/DECISIONS.md](docs/DECISIONS.md)
 - Status, benchmarks & smoke test log: [docs/STATUS.md](docs/STATUS.md)

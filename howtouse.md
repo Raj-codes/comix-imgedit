@@ -1,0 +1,124 @@
+# How to Use Comix Fix (`comix-imgedit`)
+
+**Comix Fix** cuts an image into pixel-exact segments (rectangles, squares, ellipses, polygons, Bézier curves, or full-canvas layouts), exports native-size lossless PNG pieces for editing in Krita or any image editor, and reinserts them at the exact original coordinates with zero manual alignment.
+
+---
+
+## 1. Launch the App
+
+- **Standalone Windows EXE (easiest):** double-click `comix-fix.exe` in this folder (`T:\Projects\comix-imgedit\comix-fix.exe`).
+  - You can also drag an image or `.cxproj` folder onto `comix-fix.exe`, or launch from PowerShell: `.\comix-fix.exe path\to\image.png`.
+- **From source:**
+  ```powershell
+  .venv\Scripts\python.exe -m comix_imgedit
+  ```
+
+---
+
+## 2. Quick Round-Trip: Cut → Edit Externally → Reinsert
+
+1. **Open an image:** Click **Open** (top-left) or drag-and-drop a PNG/JPEG onto the window.
+   - EXIF orientation is resolved once on import into canonical straight-alpha `RGBA8`.
+2. **Select a region:**
+   - Press **`M`** (**Rect**) and drag on the canvas, **or**
+   - Type exact integer **`X`, `Y`, `W`, `H`** coordinates in the right **Placement (px)** panel and click **Create rect** / **Apply**.
+   - Your segment appears in the **Segments** list (e.g., `s0001`).
+   - While a segment is in **Draft** state you can drag its handles, nudge it with **Arrow keys** (`1 px`) or **`Shift + Arrow`** (`10 px`), or **Cut** (`C`) it into two adjacent pieces.
+3. **Export the piece:**
+   - **Option A — Direct Krita round trip (fastest):** Select `s0001` and click **Edit in Krita**.
+     - Exports `s0001.png` at native pixel size into your output folder (default: `B:\Graphics\Krita\comix-edit\s0001.png`), launches Krita automatically, and watches the file for saves.
+   - **Option B — Any external editor:** Click **Export piece** to save `s0001.png` (defaults to `B:\Graphics\Krita\comix-edit\`).
+   - *Note:* Exporting **freezes** that segment's placement permanently so coordinates can never drift. To make a moved/resized copy later, click **Duplicate as new segment**.
+4. **Edit in Krita (or Photoshop / CSP / GIMP):**
+   - Paint, relight, or retouch inside the exported PNG.
+   - **Hard rule:** Keep the **exact same pixel width × height** (do not crop, resize, or auto-trim transparent margins). Save as PNG.
+5. **Reinsert into the original image:**
+   - **From Krita:** Just press `Ctrl+S` in Krita — Comix Fix detects the save (~300 ms debounce for Krita's atomic temp-file rename) and automatically opens **Replace review**.
+   - **From any other editor:** Click **Replace…** on the top bar (or drag-and-drop the edited PNG onto the segment on the canvas).
+   - Inspect your edit **in context** using:
+     - **`A/B (Tab)`** — toggle before/after
+     - **`Swipe`** — drag divider across the patch
+     - **`Diff heatmap`** — red = changed pixels inside mask; yellow = changed pixels outside mask *(will be ignored)*
+   - Check the validation stats (dimensions, bit depth, ICC profile) and click **Apply**.
+6. **Save final image:**
+   - Click **Export image** to write the lossless full-canvas PNG (defaults to `B:\Graphics\Krita\comix-edit\<name>_edited.png`).
+   - Every pixel outside your mask stays **bit-identical** to the locked base image.
+   - Press **`Ctrl+Z`** / **`Ctrl+Shift+Z`** at any time to undo or redo replacements.
+
+---
+
+## 3. Buttons, Panels & Keyboard Shortcuts
+
+### Primary Top Bar (workflow order)
+| Button | Action |
+|---|---|
+| **Open** | Open a PNG/JPEG canvas (prompts before lossy 16-bit downconversion). |
+| **Export piece** | Export the selected segment to a native-size lossless PNG (`s0001.png`). |
+| **Edit in Krita** | Export to the output folder, launch Krita with the piece, and watch for saves. |
+| **Replace…** | Pick an edited PNG for the selected segment and open **Replace review**. |
+| **Export image** | Export the full composited canvas as a lossless RGBA8 PNG (runs off the UI thread). |
+| **Undo / Redo** | Reversible blob-backed undo/redo (`Ctrl+Z` / `Ctrl+Shift+Z`, `Ctrl+Y`). |
+
+### Secondary Bar (Project, Batch, Layouts & Output Folder)
+| Button | Action |
+|---|---|
+| **Save .cxproj** | Save the project folder (`manifest.json`, `base.png`, `pieces/`, `masks/`, `blobs/`). |
+| **Open .cxproj** | Reopen a project folder (works even if `base.png` was deleted → Reconstruction mode). |
+| **Export .cxpz** | Package the project into a single portable ZIP bundle (`.cxpz`). |
+| **Export all** | Batch-export every segment (`s0001.png`, plus `s0001.mask.png` for non-rect shapes). |
+| **Import folder** | Batch-import edited PNGs matched strictly by segment ID in the filename stem (e.g. `s0001.png`, `cheek_s0002_v2.png`) and display a **Batch Summary** (Matched / Unchanged / Unmatched / Rejected). |
+| **Generate…** | Create a full-canvas or ROI partition layout (`Grid rows×cols`, `Grid tile size`, `Seeded BSP rectangles`, or `Seeded jigsaw grid`) with zero gaps and zero overlaps. |
+| **Rebuild** | Reconstruct the full canvas purely from exported pieces + manifest (even without `base.png`), showing the **Coverage Report** and explicit **Allow incomplete** guard. |
+| **Output folder** | Open the active output folder directly in Windows File Explorer. |
+| **Set output…** | Change and remember the default output folder (default: `B:\Graphics\Krita\comix-edit`). |
+
+### Left Tool Rail & Navigation Shortcuts
+| Tool / Action | Shortcut | Notes |
+|---|---|---|
+| **Select** | `V` | Pick, move, or resize Draft segments. |
+| **Rect** | `M` | Drag canonical integer rectangles. |
+| **Pan** | Hold `Space` + drag (or Middle-click) | Pan viewport without altering image coordinates. |
+| **Ellipse** | `E` | Drag curved oval patch (authoritative pixel-center mask). |
+| **Polygon** | `P` | Click vertices; press `Enter` or double-click to close. |
+| **Bézier** | `B` | Click/drag tangent handles; press `Enter` to close. |
+| **Freehand** | `L` | Draw freehand closed contour. |
+| **Cut** | `C` | Draw a cut line across a Draft segment to split it into two seamless complementary pieces. |
+| **Zoom** | `Ctrl + Mouse Wheel` | Cursor-centered zoom (nearest-neighbor ≥ 100%, pixel grid ≥ 800%). |
+| **Fit / 100%** | `0` / `1` | Fit entire canvas or jump to 1:1 native pixel scale. |
+| **Nudge Draft** | `Arrow` / `Shift + Arrow` | Move Draft segment by `1 px` or `10 px`. |
+
+### Right Inspector
+- **Placement (px):** Exact integer `X`, `Y`, `W`, `H` spinboxes (out-of-bounds or zero-area inputs are rejected with an inline error — never silently clamped). Shows segment kind badge, mask `area_px`, `Z` order, and **Locked · Exported** badge once frozen.
+- **Patch Options (Opt-In):**
+  - **Feather (`px`):** Default **OFF**. Softens edges strictly *inside* the binary mask in patch mode (automatically disabled in `partition` mode to prevent seams).
+  - **Context margin (`px`):** Default `0`. Exports extra surrounding pixels so you can see context while painting, while compositing strictly inside the original inner mask.
+- **Constraints:** **Snap to edges** (snaps drags to neighboring segment edges), **Min / Max size**, and **Set ROI / Clear** (restricts tools and generators to a region of interest).
+- **Segments List:** Thumbnail, ID & name, shape kind, dimensions & pixel area, `Up ↑` / `Down ↓` z-order controls, and status chips: `Draft · Exported · Edited · Replaced · Missing · Rejected`.
+
+---
+
+## 4. Krita Integration (To & From)
+
+### Automatic Krita Discovery
+Comix Fix searches for Krita in this order:
+1. Environment variable `COMIX_KRITA_PATH` (if set)
+2. `B:\apps\Krita\bin\krita.exe` (and `B:\apps\Krita\krita.exe`)
+3. `C:\Program Files\Krita (x64)\bin\krita.exe` and `C:\Program Files\Krita*\bin\krita.exe`
+4. `%LOCALAPPDATA%\Programs\Krita*\bin\krita.exe`
+5. `krita` on system `PATH`
+
+When launching Krita, Comix Fix strips Qt6 environment variables (`QT_QPA_PLATFORM`, `QT_PLUGIN_PATH`, etc.) so Krita's bundled Qt5 starts reliably without DLL or platform-plugin conflicts.
+
+### Live Round-Trip Behavior
+- Clicking **Edit in Krita** exports `<output_dir>\<segment_id>.png` (default `B:\Graphics\Krita\comix-edit\s0001.png`) with optional PNG `tEXt` metadata `comix:segment = <project_id>/<segment_id>` and embedded ICC profile.
+- **Atomic save watching:** Krita saves PNGs by writing a temporary file and renaming it over the original. Comix Fix watches both the file and its parent directory with a 300 ms debounce, waits for the file to be readable, marks the segment `Edited`, and opens **Replace review** automatically.
+- **Non-destructive guardrails:**
+  - If you accidentally crop or resize the canvas in Krita, Comix Fix rejects the file with `E_SIZE_MISMATCH` and leaves your image untouched. *(Fix in Krita: `Image → Canvas Size` back to the expected dimensions.)*
+  - If Krita strips the `comix:segment` PNG tag, that is allowed — the project manifest is always the source of truth. If the tag is present and belongs to a different segment/project, it is rejected with `E_PROJECT_MISMATCH`.
+  - If you paint outside a curved mask's transparent border in Krita, **Replace review** highlights those pixels in yellow (`changed outside mask — will be ignored`) and guarantees they never overwrite the base image.
+- **Quick access to saved files:** Click **Output folder** at any time to jump straight to `B:\Graphics\Krita\comix-edit` in Explorer, or **Set output…** to point to another working directory.
+
+### Programmatic & Agentic AI Usage
+- **CLI launch with file:** `.\comix-fix.exe path\to\portrait.png` or `.\comix-fix.exe path\to\project.cxproj`
+- **Python API (Qt-free):** Import `Engine`, `Codec`, `ProjectStore`, and `DocumentController` directly from `comix_imgedit.core`, `comix_imgedit.io`, and `comix_imgedit.app.document` for headless batch pipelines.
+- **MCP Server (for AI agents + Krita MCP):** See [mcp-notes.md](mcp-notes.md) for connecting Antigravity or any MCP client to the headless `comix-fix-mcp` server to orchestrate automated segment cut → Krita MCP edit → pixel-exact reinsert workflows.
