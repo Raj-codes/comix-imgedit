@@ -52,11 +52,15 @@ DEFAULT_OUTPUT_DIR = Path(r"B:\Graphics\Krita\comix-edit")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 MCP_INSTRUCTIONS = (
-    "Comix Fix MCP Server: pixel-exact image segmentation and lossless external-editor "
-    "round-trip compositing. Canonical integer coordinates [x, x+w) x [y, y+h) top-left origin. "
-    "Recommended Krita MCP workflow: open_image -> add_rect_segment / add_shape_segment -> "
-    "export_piece -> edit exported PNG in Krita (keep exact width x height!) -> "
-    "preview_replace -> apply_replace -> export_image. Never silently resize or crop pieces."
+    "Comix Fix MCP Server: pixel-exact image segmentation, lossless external-editor "
+    "round-trip compositing, and non-destructive Foreground Protection / Fog Masking. "
+    "Canonical integer coordinates [x, x+w) x [y, y+h) top-left origin. "
+    "Patch workflow: open_image -> add_rect_segment / add_shape_segment -> export_piece -> "
+    "edit exported PNG in Krita (keep exact width x height!) -> preview_replace -> "
+    "apply_replace -> export_image. "
+    "Fog Mask workflow: open_image -> fog_edit_mask -> fog_export_masked (opaque white mask) -> "
+    "edit background externally -> fog_preview_reimport -> fog_apply_reimport -> "
+    "fog_export_reconstructed (exact protected foreground + edited background)."
 )
 
 
@@ -786,6 +790,206 @@ class ComixMCPBackend:
             }
         )
 
+    # --- Foreground Protection / Fog Masking backend operations ---
+
+    def _fog_summary(self, ctrl: DocumentController) -> dict[str, Any]:
+        assert ctrl.manifest is not None
+        cw = ctrl.manifest.canvas.width
+        ch = ctrl.manifest.canvas.height
+        prot = int(np.count_nonzero(ctrl.fog_mask)) if ctrl.fog_mask is not None else 0
+        return {
+            "protected_px": prot,
+            "total_px": cw * ch,
+            "coverage_pct": round(100.0 * prot / max(1, cw * ch), 3),
+            "fog_visible": ctrl.fog_visible,
+            "view_mode": ctrl.fog_view_mode,
+            "blend_enabled": ctrl.fog_blend_enabled,
+            "blend_radius_px": ctrl.fog_blend_radius_px,
+            "has_edited_background": ctrl.fog_edited_bg is not None,
+            "can_undo": ctrl.undo_stack.can_undo,
+            "can_redo": ctrl.undo_stack.can_redo,
+        }
+
+    def fog_edit_mask(
+        self,
+        operation: Literal[
+            "brush", "rect", "circle", "ellipse", "cloud", "polygon", "freehand",
+            "morph", "auto_segment", "clear",
+        ],
+        *,
+        geometry: dict[str, Any] | None = None,
+        points: list[list[float]] | None = None,
+        radius_px: float = 24.0,
+        erase: bool = False,
+        delta_px: int = 0,
+        sensitivity: float = 0.5,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        entry = self._resolve_session(session_id)
+        ctrl = entry.controller
+        if operation == "brush":
+            pts = points if points is not None else (geometry or {}).get("points", [])
+            ctrl.apply_fog_brush(pts, float(radius_px), erase=bool(erase))
+        elif operation == "morph":
+            ctrl.morph_fog_mask(int(delta_px))
+        elif operation == "auto_segment":
+            ctrl.auto_segment_fog_subject(sensitivity=float(sensitivity))
+        elif operation == "clear":
+            ctrl.clear_fog_mask()
+        else:
+            geom = dict(geometry or {})
+            if points is not None and "points" not in geom:
+                geom["points"] = points
+            ctrl.apply_fog_shape(operation, geom, erase=bool(erase))
+        return _ok({"session_id": entry.session_id, "fog": self._fog_summary(ctrl)})
+
+    def fog_set_options(
+        self,
+        *,
+        fog_visible: bool | None = None,
+        view_mode: Literal["fog_preview", "export_preview", "original", "reconstructed"]
+        | None = None,
+        blend_enabled: bool | None = None,
+        blend_radius_px: int | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        entry = self._resolve_session(session_id)
+        ctrl = entry.controller
+        if fog_visible is not None:
+            ctrl.set_fog_visible(bool(fog_visible))
+        if view_mode is not None:
+            ctrl.set_fog_view_mode(view_mode)
+        if blend_enabled is not None or blend_radius_px is not None:
+            be_flag = ctrl.fog_blend_enabled if blend_enabled is None else bool(blend_enabled)
+            br_val = ctrl.fog_blend_radius_px if blend_radius_px is None else int(blend_radius_px)
+            ctrl.set_fog_blending(be_flag, br_val)
+        return _ok({"session_id": entry.session_id, "fog": self._fog_summary(ctrl)})
+
+    def fog_export_masked(
+        self,
+        *,
+        out_path: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        entry = self._resolve_session(session_id)
+        ctrl = entry.controller
+        assert ctrl.manifest is not None
+        if out_path is not None:
+            target = Path(out_path)
+        else:
+            stem = "canvas"
+            if ctrl.manifest.base and ctrl.manifest.base.source_filename:
+                stem = Path(ctrl.manifest.base.source_filename).stem
+            target = self._ensure_dir(entry.output_dir) / f"{stem}_fog_masked.png"
+        saved = ctrl.export_fog_masked_image(target)
+        decoded = self._codec.decode_image(saved)
+        return _ok(
+            {
+                "session_id": entry.session_id,
+                "path": str(saved),
+                "width": decoded.width,
+                "height": decoded.height,
+                "raster_sha256": self._engine.raster_sha256(decoded.data),
+                "fog": self._fog_summary(ctrl),
+            }
+        )
+
+    def fog_preview_reimport(
+        self,
+        png_path: str,
+        *,
+        save_diff_heatmap_path: str | None = None,
+        confirm_16bit_downconvert: bool = False,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        entry = self._resolve_session(session_id)
+        cand, stats = entry.controller.prepare_fog_background_reimport(
+            Path(png_path), confirm_16bit_downconvert=confirm_16bit_downconvert
+        )
+        heatmap_saved: str | None = None
+        if save_diff_heatmap_path and stats.diff_heatmap is not None:
+            hp = Path(save_diff_heatmap_path)
+            self._codec.save_png(stats.diff_heatmap, hp)
+            heatmap_saved = str(hp)
+        return _ok(
+            {
+                "session_id": entry.session_id,
+                "width": stats.width,
+                "height": stats.height,
+                "expected_width": stats.expected_width,
+                "expected_height": stats.expected_height,
+                "changed_background_px": stats.changed_background_px,
+                "changed_protected_px": stats.changed_protected_px,
+                "protected_px": stats.protected_px,
+                "background_px": stats.background_px,
+                "bit_depth_ok": stats.bit_depth_ok,
+                "profile_match": stats.profile_match,
+                "warnings": list(stats.warnings),
+                "candidate_sha256": self._engine.raster_sha256(cand.data),
+                "diff_heatmap_path": heatmap_saved,
+            }
+        )
+
+    def fog_apply_reimport(
+        self,
+        png_path: str,
+        *,
+        blend_enabled: bool | None = None,
+        blend_radius_px: int | None = None,
+        confirm_16bit_downconvert: bool = False,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        entry = self._resolve_session(session_id)
+        ctrl = entry.controller
+        src = Path(png_path)
+        cand, stats = ctrl.prepare_fog_background_reimport(
+            src, confirm_16bit_downconvert=confirm_16bit_downconvert
+        )
+        if blend_enabled is not None or blend_radius_px is not None:
+            be_flag = ctrl.fog_blend_enabled if blend_enabled is None else bool(blend_enabled)
+            br_val = ctrl.fog_blend_radius_px if blend_radius_px is None else int(blend_radius_px)
+            ctrl.set_fog_blending(be_flag, br_val)
+        reconstructed = ctrl.apply_fog_background_reimport(cand, source_name=src.name)
+        return _ok(
+            {
+                "session_id": entry.session_id,
+                "changed_background_px": stats.changed_background_px,
+                "changed_protected_px_ignored": stats.changed_protected_px,
+                "warnings": list(stats.warnings),
+                "reconstructed_sha256": self._engine.raster_sha256(reconstructed),
+                "fog": self._fog_summary(ctrl),
+            }
+        )
+
+    def fog_export_reconstructed(
+        self,
+        *,
+        out_path: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        entry = self._resolve_session(session_id)
+        ctrl = entry.controller
+        assert ctrl.manifest is not None
+        if out_path is not None:
+            target = Path(out_path)
+        else:
+            stem = "canvas"
+            if ctrl.manifest.base and ctrl.manifest.base.source_filename:
+                stem = Path(ctrl.manifest.base.source_filename).stem
+            target = self._ensure_dir(entry.output_dir) / f"{stem}_fog_final.png"
+        saved = ctrl.export_fog_reconstructed_image(target)
+        reconstructed = ctrl.get_fog_reconstructed_raster()
+        return _ok(
+            {
+                "session_id": entry.session_id,
+                "path": str(saved),
+                "width": int(reconstructed.shape[1]),
+                "height": int(reconstructed.shape[0]),
+                "raster_sha256": self._engine.raster_sha256(reconstructed),
+                "fog": self._fog_summary(ctrl),
+            }
+        )
+
     def close_session(self, session_id: str | None = None) -> dict[str, Any]:
         entry = self._resolve_session(session_id)
         entry.controller.cleanup()
@@ -1050,6 +1254,110 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         """Save the active session to a .cxproj folder or portable .cxpz ZIP bundle."""
         return _safe_call(be.save_project, dest_path, as_bundle=as_bundle, session_id=session_id)
+
+    @mcp.tool(annotations=mut)
+    def fog_edit_mask(
+        operation: Literal[
+            "brush",
+            "rect",
+            "circle",
+            "ellipse",
+            "cloud",
+            "polygon",
+            "freehand",
+            "morph",
+            "auto_segment",
+            "clear",
+        ],
+        geometry: dict[str, Any] | None = None,
+        points: list[list[float]] | None = None,
+        radius_px: float = 24.0,
+        erase: bool = False,
+        delta_px: int = 0,
+        sensitivity: float = 0.5,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Edit the non-destructive Foreground Protection / Fog Mask (undoable)."""
+        return _safe_call(
+            be.fog_edit_mask,
+            operation,
+            geometry=geometry,
+            points=points,
+            radius_px=radius_px,
+            erase=erase,
+            delta_px=delta_px,
+            sensitivity=sensitivity,
+            session_id=session_id,
+        )
+
+    @mcp.tool(annotations=mut)
+    def fog_set_options(
+        fog_visible: bool | None = None,
+        view_mode: Literal["fog_preview", "export_preview", "original", "reconstructed"]
+        | None = None,
+        blend_enabled: bool | None = None,
+        blend_radius_px: int | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Configure Fog Mask visibility, preview mode, and reconstruction blend."""
+        return _safe_call(
+            be.fog_set_options,
+            fog_visible=fog_visible,
+            view_mode=view_mode,
+            blend_enabled=blend_enabled,
+            blend_radius_px=blend_radius_px,
+            session_id=session_id,
+        )
+
+    @mcp.tool(annotations=mut)
+    def fog_export_masked(
+        out_path: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Export full-canvas PNG with protected foreground concealed by opaque white pixels."""
+        return _safe_call(be.fog_export_masked, out_path=out_path, session_id=session_id)
+
+    @mcp.tool(annotations=ro)
+    def fog_preview_reimport(
+        png_path: str,
+        save_diff_heatmap_path: str | None = None,
+        confirm_16bit_downconvert: bool = False,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate an externally edited background PNG without mutating state."""
+        return _safe_call(
+            be.fog_preview_reimport,
+            png_path,
+            save_diff_heatmap_path=save_diff_heatmap_path,
+            confirm_16bit_downconvert=confirm_16bit_downconvert,
+            session_id=session_id,
+        )
+
+    @mcp.tool(annotations=mut)
+    def fog_apply_reimport(
+        png_path: str,
+        blend_enabled: bool | None = None,
+        blend_radius_px: int | None = None,
+        confirm_16bit_downconvert: bool = False,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Reimport a validated edited background PNG and keep protected foreground."""
+        return _safe_call(
+            be.fog_apply_reimport,
+            png_path,
+            blend_enabled=blend_enabled,
+            blend_radius_px=blend_radius_px,
+            confirm_16bit_downconvert=confirm_16bit_downconvert,
+            session_id=session_id,
+        )
+
+    @mcp.tool(annotations=mut)
+    def fog_export_reconstructed(
+        out_path: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Export final reconstructed lossless PNG (foreground + edited BG; no fog)."""
+        return _safe_call(be.fog_export_reconstructed, out_path=out_path, session_id=session_id)
 
     @mcp.tool(annotations=mut)
     def close_session(session_id: str | None = None) -> dict[str, Any]:

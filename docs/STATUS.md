@@ -1,6 +1,6 @@
 # Project Status — Comix ImgEdit
 
-**Current phase:** Phase 3 [V1] complete (`v0.3.0`)
+**Current phase:** Phase 3 [V1] + MCP Server + Foreground Protection / Fog Masking complete
 **Repo:** https://github.com/Raj-codes/comix-imgedit (public)
 
 ## Done
@@ -12,6 +12,10 @@
   - `ui/generator_panel.py` (`GeneratorDialog`), edge snapping, ROI overlay, min/max size constraints, two-line segment cards (zero truncation).
   - `scripts/bench.py`, `scripts/make_screenshots.py` (4 realistic portrait screenshots on `image_6139b41b.png`, all `<= 300 KB`), `scripts/make_icon.py` (`assets/comix-fix.ico` / `.png`), `tests/acceptance/golden_hashes.json`, `comix-fix.spec` (`dist/comix-fix/comix-fix.exe` with embedded icon, verified in real Windows GUI mode via `--check` and `--self-test` after filtering Conda `icu*.dll` from PyInstaller binaries).
   - **Tests:** `182 passed, 0 skipped` (all `AT-01..AT-16` passing including live Krita CLI round trip against `B:\apps\Krita\bin\krita.exe`). `ruff check .`: clean.
+- **Post-V1 Extensions (Output folder, MCP Server, Foreground Protection / Fog Masking):**
+  - Output folder toolbar controls (`Output folder` Explorer launcher + `Set output…`, default `B:\Graphics\Krita\comix-edit`, persisted via `QSettings`), standalone `comix-fix.exe` in project root, `howtouse.md`, headless Qt-free MCP server (`src/comix_imgedit/mcp_server.py`, 25 tools, `mcp-notes.md`).
+  - **Foreground Protection / Fog Masking (`core/fog_mask.py`, `ui/fog_panel.py`, `Segments | Fog Mask` mode):** non-destructive brush, eraser, circle, ellipse, cloud stamp, polygon, freehand, rect, expand/contract, offline border-contrast/alpha auto-masking, frosted editing preview vs solid-white opaque export preview, `FogReimportDialog` with strict dimension/orientation validation, exact preservation (default, pixel-identical) vs opt-in boundary blend, `.cxproj`/`.cxpz` persistence (`fog/protection.mask.png` + `manifest.fog_mask`), and 6 MCP fog tools.
+  - **Tests:** `197 passed, 0 skipped`, `ruff check .` clean, and frozen `T:\Projects\comix-imgedit\comix-fix.exe` verified on real Windows GUI (`--check` + `--self-test` 6/6 checks including `fog_mask_roundtrip_and_reveal`).
 
 ## §6.3 Performance Benchmarks (`scripts/bench.py --strict`)
 

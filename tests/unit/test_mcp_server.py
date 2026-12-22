@@ -195,6 +195,12 @@ def test_live_stdio_mcp_handshake_and_round_trip(tmp_path: Path) -> None:
                     "export_image",
                     "generate_layout",
                     "rebuild_from_pieces",
+                    "fog_edit_mask",
+                    "fog_set_options",
+                    "fog_export_masked",
+                    "fog_preview_reimport",
+                    "fog_apply_reimport",
+                    "fog_export_reconstructed",
                 ):
                     assert required in tool_names
 
@@ -258,3 +264,50 @@ def test_live_stdio_mcp_handshake_and_round_trip(tmp_path: Path) -> None:
                 assert engine.rasters_equal(final_arr[15:16, 15:16], piece[3:4, 5:6], "strict")
 
     asyncio.run(_run())
+
+
+def test_mcp_backend_fog_mask_roundtrip(tmp_path: Path) -> None:
+    codec = Codec()
+    orig = _unique_rgba(96, 80)
+    src_png = tmp_path / "scene.png"
+    codec.save_png(orig, src_png)
+
+    be = ComixMCPBackend(default_output_dir=tmp_path / "out")
+    opened = be.open_image(str(src_png))
+    sid = opened["session_id"]
+
+    r1 = be.fog_edit_mask("rect", geometry={"x": 20, "y": 15, "w": 30, "h": 25}, session_id=sid)
+    assert r1["ok"] is True and r1["fog"]["protected_px"] == 750
+
+    r2 = be.fog_edit_mask(
+        "cloud", geometry={"cx": 72.0, "cy": 52.0, "radius": 12.0}, session_id=sid
+    )
+    assert r2["ok"] is True and r2["fog"]["protected_px"] > 750
+
+    exp = be.fog_export_masked(session_id=sid)
+    assert exp["ok"] is True
+    masked_path = Path(exp["path"])
+    masked_arr = codec.decode_image(masked_path).data
+    assert np.all(masked_arr[15:40, 20:50] == np.array([255, 255, 255, 255], dtype=np.uint8))
+
+    # Externally edit background
+    edited = masked_arr.copy()
+    edited[..., 2] = np.bitwise_xor(edited[..., 2], np.uint8(0x77))
+    edited_path = tmp_path / "bg_edit.png"
+    codec.save_png(edited, edited_path)
+
+    prev = be.fog_preview_reimport(str(edited_path), session_id=sid)
+    assert prev["ok"] is True and prev["changed_background_px"] > 0
+
+    app = be.fog_apply_reimport(str(edited_path), session_id=sid)
+    assert app["ok"] is True and app["fog"]["has_edited_background"] is True
+
+    opt = be.fog_set_options(fog_visible=False, view_mode="reconstructed", session_id=sid)
+    assert opt["ok"] is True and opt["fog"]["fog_visible"] is False
+
+    fin = be.fog_export_reconstructed(session_id=sid)
+    assert fin["ok"] is True
+    final_arr = codec.decode_image(Path(fin["path"])).data
+    assert np.array_equal(final_arr[15:40, 20:50], orig[15:40, 20:50])
+    assert np.array_equal(final_arr[0:10, 0:10], edited[0:10, 0:10])
+    be.close_session(sid)

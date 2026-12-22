@@ -157,6 +157,74 @@ def _run_self_test(window, app, out_json: Path | None) -> int:
             assert err.code is ErrorCode.E_INCOMPLETE_COVERAGE
         checks["jigsaw_and_reconstruction"] = "ok"
 
+        # 7. Foreground Protection / Fog Masking E2E through actual GUI MainWindow
+        window.open_image_path(img_path)
+        window.set_workspace_mode("fog")
+        app.processEvents()
+        # Multiple disconnected regions: irregular brush stroke + cloud stamp + rect
+        assert window.apply_fog_brush([(60.0, 60.0), (80.0, 90.0)], 14.0, erase=False)
+        assert window.apply_fog_shape("cloud", {"cx": 190.0, "cy": 120.0, "radius": 24.0})
+        assert window.apply_fog_shape("rect", {"x": 16, "y": 130, "w": 24, "h": 24})
+        app.processEvents()
+
+        fog_mask = window.controller.fog_mask
+        assert fog_mask is not None and int(np.count_nonzero(fog_mask)) > 0
+
+        # Export opaque-white fog-masked PNG & verify solid white inside mask, verbatim outside
+        fog_export_path = tmp / "fog_masked.png"
+        assert window.export_fog_masked_to(fog_export_path) is not None
+        exported_fog = codec.decode_image(fog_export_path).data
+        assert exported_fog.shape == arr.shape
+        prot = fog_mask > 0
+        bg_only = ~prot
+        assert np.all(exported_fog[prot] == np.array([255, 255, 255, 255], dtype=np.uint8))
+        assert np.array_equal(exported_fog[bg_only], arr[bg_only])
+
+        # Simulate external editor modifying entire canvas (both background and white-fog area)
+        ext_edited = exported_fog.copy()
+        ext_edited[..., 0] = np.bitwise_xor(ext_edited[..., 0], np.uint8(0x55))
+        ext_edited[..., 1] = np.clip(ext_edited[..., 1].astype(np.int16) + 30, 0, 255).astype(
+            np.uint8
+        )
+        ext_bg_path = tmp / "fog_bg_edited.png"
+        codec.save_png(ext_edited, ext_bg_path)
+
+        # Wrong-size background must be rejected cleanly without mutating state
+        bad_bg_path = tmp / "fog_bg_bad_size.png"
+        codec.save_png(ext_edited[:-2, :-2], bad_bg_path)
+        assert window.trigger_fog_reimport_dialog(bad_bg_path, modal=False) is None
+        assert window.controller.fog_edited_bg is None
+
+        # Open FogReimportDialog in GUI and accept
+        fog_dlg = window.trigger_fog_reimport_dialog(ext_bg_path, modal=False)
+        assert fog_dlg is not None
+        app.processEvents()
+        fog_dlg.accept()
+        app.processEvents()
+        assert window.controller.fog_edited_bg is not None
+
+        # Hide fog -> reveal original foreground over edited background -> export final
+        window.fog_panel.show_fog_check.setChecked(False)
+        window.controller.set_fog_view_mode("reconstructed")
+        app.processEvents()
+        fog_final_path = tmp / "fog_final.png"
+        assert window.export_fog_final_to(fog_final_path) is not None
+        final_arr = codec.decode_image(fog_final_path).data
+        assert np.array_equal(final_arr[prot], arr[prot])
+        assert np.array_equal(final_arr[bg_only], ext_edited[bg_only])
+
+        # Verify project save/reopen preserves fog mask + edited background + exact reconstruction
+        fog_proj = tmp / "fog_demo.cxproj"
+        window.controller.save_project(fog_proj)
+        window.open_project_path(fog_proj)
+        assert window.controller.fog_mask is not None
+        assert np.array_equal(window.controller.fog_mask, fog_mask)
+        assert engine.rasters_equal(
+            window.controller.get_fog_reconstructed_raster(), final_arr, "strict"
+        )
+        window.set_workspace_mode("segments")
+        checks["fog_mask_roundtrip_and_reveal"] = "ok"
+
     payload = {
         "status": "PASS",
         "frozen": bool(getattr(sys, "frozen", False)),

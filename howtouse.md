@@ -56,8 +56,9 @@
 | **Export piece** | Export the selected segment to a native-size lossless PNG (`s0001.png`). |
 | **Edit in Krita** | Export to the output folder, launch Krita with the piece, and watch for saves. |
 | **Replace…** | Pick an edited PNG for the selected segment and open **Replace review**. |
-| **Export image** | Export the full composited canvas as a lossless RGBA8 PNG (runs off the UI thread). |
-| **Undo / Redo** | Reversible blob-backed undo/redo (`Ctrl+Z` / `Ctrl+Shift+Z`, `Ctrl+Y`). |
+| **Export image** | Export the full composited canvas as a lossless RGBA8 PNG (in Fog Mask mode, exports the reconstructed foreground + edited background). |
+| **Segments \| Fog Mask** | Switch between piece segmentation/jigsaw mode and non-destructive Foreground Protection / Fog Mask mode. |
+| **Undo / Redo** | Reversible undo/redo (`Ctrl+Z` / `Ctrl+Shift+Z`, `Ctrl+Y`) for segment replacements, fog mask edits, and background reimports. |
 
 ### Secondary Bar (Project, Batch, Layouts & Output Folder)
 | Button | Action |
@@ -94,6 +95,32 @@
   - **Context margin (`px`):** Default `0`. Exports extra surrounding pixels so you can see context while painting, while compositing strictly inside the original inner mask.
 - **Constraints:** **Snap to edges** (snaps drags to neighboring segment edges), **Min / Max size**, and **Set ROI / Clear** (restricts tools and generators to a region of interest).
 - **Segments List:** Thumbnail, ID & name, shape kind, dimensions & pixel area, `Up ↑` / `Down ↓` z-order controls, and status chips: `Draft · Exported · Edited · Replaced · Missing · Rejected`.
+
+---
+
+## 3.5. Foreground Protection / Fog Masking Mode
+
+Use **Fog Mask** mode when you want to edit the **background** of an image in Krita or another external editor while keeping one or more foreground subjects (e.g., a character standing in a kitchen) 100% protected at their exact original coordinates:
+
+1. Click **Fog Mask** on the top bar (next to **Segments**). Your existing segments stay untouched.
+2. **Mask the foreground subjects** (multiple disconnected regions supported; zoom in for pixel-level refinement):
+   - **Tools (`FOG TOOLS` rail):** `Brush (G)`, `Eraser (X)`, `Circle`, `Ellipse (E)`, `Cloud Stamp`, `Polygon (P)`, `Freehand (L)`, `Rect (M)`, `Pan`.
+   - **Brush / Stamp Radius:** Adjust with the slider or spinbox (`1–250 px`).
+   - **Refinement:** Use **Expand +** / **Contract −** (`1–64 px`), offline **Auto-mask subject** (border-contrast/alpha heuristic — refine fine hair or translucent edges manually), **Clear**, and `Ctrl+Z` / `Ctrl+Shift+Z` undo/redo.
+3. **Preview clearly before exporting:**
+   - **Fog Preview (default):** Translucent frosted white veil + cyan contour so you can still see the subject while refining the mask.
+   - **Opaque Export:** Shows the exact solid white `(255, 255, 255, 255)` pixels that will be written to the exported PNG.
+   - **Original:** Shows the untouched immutable original image.
+   - **Reconstructed** (or uncheck **Show Fog**): Reveals the protected original foreground over your edited background with zero fog.
+4. **Export & edit the background:**
+   - Click **1. Export opaque-white masked PNG** (or **Edit masked PNG in Krita** for auto-launch + live save watching).
+   - The exported lossless PNG has the exact original canvas dimensions, visible background untouched, and concealed subjects replaced with opaque white `(255, 255, 255, 255)` — no foreground pixels leak into alpha or auxiliary layers.
+5. **Reimport & reveal:**
+   - Click **2. Reimport edited background…** (opens automatically on Krita `Ctrl+S`).
+   - Dimensions and canonical orientation are strictly validated (mismatches are rejected with `E_SIZE_MISMATCH` rather than stretched). Inspect **Reconstructed (After)**, **Before (`Tab`)**, and **Diff Heatmap** (green = background edits, amber = ignored edits inside protected mask), then click **Apply background**.
+   - Choose **Exact preservation (pixel-identical)** *(default)* or opt-in **Boundary blend** (`1–24 px` interior feather).
+   - Uncheck **Show Fog** (or click **Reconstructed**) to reveal your original foreground over the edited background, then click **3. Export final reconstructed PNG**. White export fog is **never** baked into the output.
+6. **Save & reopen:** Saving as `.cxproj` or `.cxpz` persists the original raster, native-resolution protection mask (`fog/protection.mask.png`), reimported background blob, visibility, view mode, and boundary blend settings.
 
 ---
 

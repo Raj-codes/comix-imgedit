@@ -110,6 +110,25 @@ _EMBEDDED_MANIFEST_V1_SCHEMA: dict[str, Any] = {
                 },
             },
         },
+        "fog_mask": {
+            "type": ["object", "null"],
+            "additionalProperties": True,
+            "properties": {
+                "enabled": {"type": "boolean"},
+                "mask_path": {"$ref": "#/$defs/relPathOrNull"},
+                "mask_sha256": {"type": ["string", "null"]},
+                "area_px": {"type": "integer", "minimum": 0},
+                "edited_background": {
+                    "oneOf": [{"type": "null"}, {"$ref": "#/$defs/contentRef"}]
+                },
+                "blend_enabled": {"type": "boolean"},
+                "blend_radius_px": {"type": "integer", "minimum": 0},
+                "view_mode": {
+                    "enum": ["fog_preview", "export_preview", "original", "reconstructed"]
+                },
+                "operations": {"type": "array", "items": {"type": "object"}},
+            },
+        },
         "next_segment_seq": {"type": "integer", "minimum": 1},
         "segments": {
             "type": "array",

@@ -291,6 +291,59 @@ class ProjectStore:
         target = _resolve_project_rel_path(project_dir, rel_path)
         return self._codec.decode_image(target)
 
+    def save_fog_mask(
+        self,
+        project_dir: Path,
+        manifest: ProjectManifest,
+        fog_mask: np.ndarray,
+    ) -> Path:
+        """Atomically save native-resolution foreground protection mask PNG."""
+        from comix_imgedit.contracts import FogMaskSpec
+
+        project_dir = Path(project_dir)
+        fog_rel = (
+            manifest.fog_mask.mask_path
+            if (manifest.fog_mask is not None and manifest.fog_mask.mask_path)
+            else "fog/protection.mask.png"
+        )
+        target = _resolve_project_rel_path(project_dir, fog_rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        self._codec.save_mask_png(fog_mask, target)
+        if manifest.fog_mask is None:
+            manifest.fog_mask = FogMaskSpec()
+        manifest.fog_mask.mask_path = fog_rel
+        manifest.fog_mask.mask_sha256 = canonical_mask_sha256(fog_mask)
+        manifest.fog_mask.area_px = int(np.count_nonzero(fog_mask > 0))
+        return target
+
+    def load_fog_mask(
+        self,
+        project_dir: Path,
+        manifest: ProjectManifest,
+    ) -> np.ndarray | None:
+        """Load foreground protection mask PNG if referenced and present."""
+        if manifest.fog_mask is None or not manifest.fog_mask.mask_path:
+            return None
+        target = _resolve_project_rel_path(Path(project_dir), manifest.fog_mask.mask_path)
+        if not target.is_file():
+            return None
+        return self._codec.load_mask_png(target)
+
+    def load_fog_edited_background(
+        self,
+        project_dir: Path,
+        manifest: ProjectManifest,
+    ) -> np.ndarray | None:
+        """Load persistent edited background blob if referenced and present."""
+        if manifest.fog_mask is None or manifest.fog_mask.edited_background is None:
+            return None
+        target = _resolve_project_rel_path(
+            Path(project_dir), manifest.fog_mask.edited_background.path
+        )
+        if not target.is_file():
+            return None
+        return np.ascontiguousarray(self._codec.decode_image(target).data, dtype=np.uint8)
+
     def save_project(
         self,
         project_dir: Path,
@@ -300,6 +353,8 @@ class ProjectStore:
         patches: dict[str, np.ndarray] | None = None,
         masks: dict[str, np.ndarray] | None = None,
         ownership: np.ndarray | None = None,
+        fog_mask: np.ndarray | None = None,
+        fog_edited_bg: np.ndarray | None = None,
         source_project_dir: Path | None = None,
     ) -> Path:
         """Persist a full `.cxproj/` layout cleanly, preserving unknown manifest/segment fields.
@@ -317,7 +372,7 @@ class ProjectStore:
         src_root = Path(source_project_dir).resolve() if source_project_dir is not None else None
         dst_root = project_dir.resolve()
         if src_root is not None and src_root != dst_root and src_root.is_dir():
-            for subdir in ("pieces", "masks", "blobs"):
+            for subdir in ("pieces", "masks", "blobs", "fog"):
                 src_sub = src_root / subdir
                 if src_sub.is_dir():
                     for item in src_sub.iterdir():
@@ -407,6 +462,19 @@ class ProjectStore:
                 ownership,
                 id_table=manifest.ownership_id_table,
             )
+
+        if fog_mask is not None:
+            self.save_fog_mask(project_dir, manifest, fog_mask)
+        if (
+            fog_edited_bg is not None
+            and manifest.fog_mask is not None
+            and manifest.fog_mask.edited_background is not None
+        ):
+            bg_target = _resolve_project_rel_path(
+                project_dir, manifest.fog_mask.edited_background.path
+            )
+            if not bg_target.is_file():
+                self._codec.save_png(fog_edited_bg, bg_target, icc_profile=icc_bytes)
 
         self.save_manifest(project_dir, manifest)
         return project_dir

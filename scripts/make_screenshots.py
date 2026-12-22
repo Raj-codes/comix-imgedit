@@ -264,6 +264,31 @@ def generate_screenshots(out_dir: Path) -> list[Path]:
         rdlg.close()
         app.processEvents()
 
+        # ------------------------------------------------------------------
+        # 5. Foreground Protection / Fog Masking mode
+        # ------------------------------------------------------------------
+        fwin = MainWindow(engine=engine, codec=codec, store=store)
+        fwin.resize(1360, 840)
+        fwin.show()
+        fwin.open_image_path(src_img)
+        fwin.set_workspace_mode("fog")
+        if is_portrait:
+            # Protect the character portrait subject with cloud stamps + ellipse
+            fwin.apply_fog_shape("ellipse", {"cx": 480.0, "cy": 470.0, "rx": 225.0, "ry": 265.0})
+            fwin.apply_fog_shape("cloud", {"cx": 465.0, "cy": 870.0, "radius": 245.0})
+            fwin.apply_fog_shape("cloud", {"cx": 270.0, "cy": 580.0, "radius": 135.0})
+        else:
+            fwin.apply_fog_shape("ellipse", {"cx": 480.0, "cy": 350.0, "rx": 180.0, "ry": 210.0})
+            fwin.apply_fog_shape("cloud", {"cx": 480.0, "cy": 540.0, "radius": 150.0})
+        app.processEvents()
+
+        shot5 = out_dir / "fog_mask.png"
+        sz5 = _save_optimized_png_under_budget(fwin.grab(), shot5)
+        assert sz5 <= MAX_SCREENSHOT_BYTES, f"fog_mask.png > 300 KB ({sz5})"
+        written.append(shot5)
+        fwin.close()
+        app.processEvents()
+
     for p in written:
         print(f"[make_screenshots] wrote {p} ({p.stat().st_size} bytes)")
     return written

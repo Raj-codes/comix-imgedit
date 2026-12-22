@@ -411,6 +411,71 @@ class GeneratorSpec:
 
 
 @dataclass
+class FogMaskSpec:
+    """Persistent non-destructive foreground protection / fog mask metadata."""
+
+    enabled: bool = True
+    mask_path: str | None = None
+    mask_sha256: str | None = None
+    area_px: int = 0
+    edited_background: ContentRef | None = None
+    blend_enabled: bool = False
+    blend_radius_px: int = 0
+    view_mode: str = "fog_preview"
+    operations: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": bool(self.enabled),
+            "mask_path": self.mask_path,
+            "mask_sha256": self.mask_sha256,
+            "area_px": int(self.area_px),
+            "edited_background": (
+                self.edited_background.to_dict() if self.edited_background else None
+            ),
+            "blend_enabled": bool(self.blend_enabled),
+            "blend_radius_px": int(self.blend_radius_px),
+            "view_mode": str(self.view_mode),
+            "operations": list(self.operations),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> FogMaskSpec | None:
+        if data is None:
+            return None
+        bg = data.get("edited_background")
+        return cls(
+            enabled=bool(data.get("enabled", True)),
+            mask_path=data.get("mask_path"),
+            mask_sha256=data.get("mask_sha256"),
+            area_px=int(data.get("area_px", 0)),
+            edited_background=ContentRef.from_dict(bg) if bg else None,
+            blend_enabled=bool(data.get("blend_enabled", False)),
+            blend_radius_px=int(data.get("blend_radius_px", 0)),
+            view_mode=str(data.get("view_mode", "fog_preview")),
+            operations=list(data.get("operations", [])),
+        )
+
+
+@dataclass(frozen=True)
+class FogReimportStats:
+    """Validation and diff metrics for a reimported background PNG."""
+
+    width: int
+    height: int
+    expected_width: int
+    expected_height: int
+    changed_background_px: int
+    changed_protected_px: int
+    protected_px: int
+    background_px: int
+    bit_depth_ok: bool = True
+    profile_match: bool = True
+    warnings: tuple[str, ...] = ()
+    diff_heatmap: np.ndarray | None = None
+
+
+@dataclass
 class ProjectManifest:
     project_id: str
     canvas: CanvasSpec
@@ -423,6 +488,7 @@ class ProjectManifest:
     generator: GeneratorSpec | None = None
     ownership_path: str | None = None
     ownership_id_table: dict[str, str] | None = None
+    fog_mask: FogMaskSpec | None = None
     next_segment_seq: int = 1
     segments: list[SegmentRecord] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
@@ -460,6 +526,8 @@ class ProjectManifest:
                 "path": self.ownership_path,
                 "id_table": dict(self.ownership_id_table) if self.ownership_id_table else {},
             }
+        if self.fog_mask is not None:
+            out["fog_mask"] = self.fog_mask.to_dict()
         return out
 
     @classmethod
@@ -474,6 +542,7 @@ class ProjectManifest:
             "coverage_rule",
             "generator",
             "ownership",
+            "fog_mask",
             "next_segment_seq",
             "segments",
         }
@@ -500,6 +569,7 @@ class ProjectManifest:
             ownership_id_table=(
                 dict(ownership.get("id_table", {})) if ownership else None
             ),
+            fog_mask=FogMaskSpec.from_dict(data.get("fog_mask")),
             next_segment_seq=seq,
             segments=segments,
             extra=extra,

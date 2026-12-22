@@ -66,7 +66,7 @@ T:\Projects\comix-imgedit\.venv\Scripts\python.exe -m pytest tests/unit/test_mcp
 
 ---
 
-## 3. Tool Reference (19 Tools)
+## 3. Tool Reference (25 Tools)
 
 All tools return a structured JSON object with `"ok": true` on success or:
 ```json
@@ -113,6 +113,16 @@ All tools return a structured JSON object with `"ok": true` on success or:
 | `undo_redo` | `action: "undo"\|"redo"`, `session_id?: str` | `applied`, `dirty_rect`, `composite_sha256`, `can_undo`, `can_redo` |
 | `export_image` | `out_path?: str`, `session_id?: str` | `path`, `width`, `height`, `raster_sha256` |
 | `rebuild_from_pieces` | `out_path?: str`, `allow_incomplete?: bool=false`, `coverage_mask_path?: str`, `session_id?: str` | `is_complete`, `covered_pixels`, `missing_pixels`, `missing_segment_ids`, `rebuilt_sha256`, `out_path`, `coverage_mask_path` |
+
+### Foreground Protection / Fog Masking
+| Tool | Parameters | Returns |
+|---|---|---|
+| `fog_edit_mask` | `operation: "brush"\|"rect"\|"circle"\|"ellipse"\|"cloud"\|"polygon"\|"freehand"\|"morph"\|"auto_segment"\|"clear"`, `geometry?`, `points?`, `radius_px?=24.0`, `erase?=false`, `delta_px?=0`, `sensitivity?=0.5`, `session_id?: str` | `fog` summary (`protected_px`, `coverage_pct`, `fog_visible`, `view_mode`, `blend_enabled`, `has_edited_background`, `can_undo`, `can_redo`) |
+| `fog_set_options` | `fog_visible?: bool`, `view_mode?: "fog_preview"\|"export_preview"\|"original"\|"reconstructed"`, `blend_enabled?: bool`, `blend_radius_px?: int`, `session_id?: str` | Updated `fog` state summary |
+| `fog_export_masked` | `out_path?: str`, `session_id?: str` | `path`, `width`, `height`, `raster_sha256`, `fog` *(opaque white `(255,255,255,255)` inside mask)* |
+| `fog_preview_reimport` | `png_path: str`, `save_diff_heatmap_path?: str`, `confirm_16bit_downconvert?: bool=false`, `session_id?: str` | Non-mutating validation (`width/height`, `changed_background_px`, `changed_protected_px`, `profile_match`, `warnings`) |
+| `fog_apply_reimport` | `png_path: str`, `blend_enabled?: bool`, `blend_radius_px?: int`, `confirm_16bit_downconvert?: bool=false`, `session_id?: str` | `changed_background_px`, `changed_protected_px_ignored`, `reconstructed_sha256`, `fog` |
+| `fog_export_reconstructed` | `out_path?: str`, `session_id?: str` | `path`, `width`, `height`, `raster_sha256`, `fog` *(original protected foreground + edited background; no white fog)* |
 
 ---
 

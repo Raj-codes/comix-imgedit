@@ -48,6 +48,7 @@ from comix_imgedit.contracts import (
     SegmentState,
 )
 from comix_imgedit.ui.dialogs import BatchSummaryDialog, ReconstructionDialog
+from comix_imgedit.ui.fog_panel import FogPanelWidget, FogReimportDialog
 from comix_imgedit.ui.inspector import InspectorWidget
 from comix_imgedit.ui.replace_review import ReplaceReviewDialog
 from comix_imgedit.ui.viewport import SUPPORTED_DROP_EXTS, ViewportTool, ViewportWidget
@@ -362,11 +363,16 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(DARK_STYLESHEET)
 
         self._selected_id: str | None = None
+        self._workspace_mode: str = "segments"
+        self._last_segment_tool: ViewportTool = ViewportTool.RECT
+        self._last_fog_tool: ViewportTool = ViewportTool.FOG_BRUSH
         self._thread_pool = QThreadPool(self)
         self._export_in_flight = False
         self._active_export_tasks: list[_AsyncPngExportTask] = []
         self._piece_watchers: dict[str, PieceFileWatcher] = {}
+        self._fog_watcher: PieceFileWatcher | None = None
         self.last_replace_dialog: ReplaceReviewDialog | None = None
+        self.last_fog_reimport_dialog: FogReimportDialog | None = None
         self.last_batch_dialog: BatchSummaryDialog | None = None
         self.last_reconstruction_dialog: ReconstructionDialog | None = None
 
@@ -377,6 +383,10 @@ class MainWindow(QMainWindow):
     @property
     def selected_segment_id(self) -> str | None:
         return self._selected_id
+
+    @property
+    def workspace_mode(self) -> str:
+        return self._workspace_mode
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -412,6 +422,33 @@ class MainWindow(QMainWindow):
             self.export_image_btn,
         ):
             top_layout.addWidget(btn)
+
+        mode_sep = QFrame()
+        mode_sep.setFrameShape(QFrame.Shape.VLine)
+        mode_sep.setStyleSheet("color: #343844;")
+        top_layout.addWidget(mode_sep)
+
+        self.mode_group = QButtonGroup(self)
+        self.mode_group.setExclusive(True)
+        self.mode_segments_btn = QPushButton("Segments")
+        self.mode_segments_btn.setObjectName("modeSegmentsBtn")
+        self.mode_segments_btn.setCheckable(True)
+        self.mode_segments_btn.setChecked(True)
+        self.mode_segments_btn.setToolTip(
+            "Piece segmentation, Krita patch round-trip, and partition reconstruction."
+        )
+        self.mode_fog_btn = QPushButton("Fog Mask")
+        self.mode_fog_btn.setObjectName("modeFogBtn")
+        self.mode_fog_btn.setCheckable(True)
+        self.mode_fog_btn.setToolTip(
+            "Non-destructive Foreground Protection / Fog Masking for background editing."
+        )
+        self.mode_group.addButton(self.mode_segments_btn)
+        self.mode_group.addButton(self.mode_fog_btn)
+        self.mode_segments_btn.clicked.connect(lambda: self.set_workspace_mode("segments"))
+        self.mode_fog_btn.clicked.connect(lambda: self.set_workspace_mode("fog"))
+        top_layout.addWidget(self.mode_segments_btn)
+        top_layout.addWidget(self.mode_fog_btn)
 
         top_layout.addStretch(1)
 
@@ -492,11 +529,18 @@ class MainWindow(QMainWindow):
         body_row.setContentsMargins(0, 0, 0, 0)
         body_row.setSpacing(0)
 
-        # Left tool rail
-        rail = QFrame()
-        rail.setObjectName("leftToolRail")
-        rail.setFixedWidth(108)
-        rail_layout = QVBoxLayout(rail)
+        # Left tool rail (stacked: 0 = Segment tools, 1 = Fog Mask tools)
+        rail_container = QFrame()
+        rail_container.setObjectName("leftToolRail")
+        rail_container.setFixedWidth(116)
+        rail_outer = QVBoxLayout(rail_container)
+        rail_outer.setContentsMargins(0, 0, 0, 0)
+        rail_outer.setSpacing(0)
+
+        self.left_rail_stack = QStackedWidget()
+
+        seg_rail = QWidget()
+        rail_layout = QVBoxLayout(seg_rail)
         rail_layout.setContentsMargins(8, 12, 8, 12)
         rail_layout.setSpacing(5)
 
@@ -564,7 +608,57 @@ class MainWindow(QMainWindow):
         }
 
         rail_layout.addStretch(1)
-        body_row.addWidget(rail)
+
+        # Fog Mask tool rail (page 1)
+        fog_rail = QWidget()
+        fog_rail_layout = QVBoxLayout(fog_rail)
+        fog_rail_layout.setContentsMargins(8, 12, 8, 12)
+        fog_rail_layout.setSpacing(5)
+
+        fog_hdr = QLabel("FOG TOOLS")
+        fog_hdr.setStyleSheet(
+            "color: #93c5fd; font-size: 10px; font-weight: 700; letter-spacing: 0.6px;"
+        )
+        fog_rail_layout.addWidget(fog_hdr)
+
+        self.fog_tool_group = QButtonGroup(self)
+        self.fog_tool_group.setExclusive(True)
+
+        self.fog_brush_btn = QPushButton("Brush (G)")
+        self.fog_eraser_btn = QPushButton("Eraser (X)")
+        self.fog_circle_btn = QPushButton("Circle")
+        self.fog_ellipse_btn = QPushButton("Ellipse (E)")
+        self.fog_cloud_btn = QPushButton("Cloud Stamp")
+        self.fog_polygon_btn = QPushButton("Polygon (P)")
+        self.fog_freehand_btn = QPushButton("Freehand (L)")
+        self.fog_rect_btn = QPushButton("Rect (M)")
+        self.fog_pan_btn = QPushButton("Pan")
+
+        self._fog_tool_button_map: dict[ViewportTool, QPushButton] = {
+            ViewportTool.FOG_BRUSH: self.fog_brush_btn,
+            ViewportTool.FOG_ERASER: self.fog_eraser_btn,
+            ViewportTool.FOG_CIRCLE: self.fog_circle_btn,
+            ViewportTool.ELLIPSE: self.fog_ellipse_btn,
+            ViewportTool.FOG_CLOUD: self.fog_cloud_btn,
+            ViewportTool.POLYGON: self.fog_polygon_btn,
+            ViewportTool.FREEHAND: self.fog_freehand_btn,
+            ViewportTool.RECT: self.fog_rect_btn,
+            ViewportTool.PAN: self.fog_pan_btn,
+        }
+
+        for tool_enum, f_btn in self._fog_tool_button_map.items():
+            f_btn.setCheckable(True)
+            self.fog_tool_group.addButton(f_btn)
+            f_btn.clicked.connect(lambda _checked=False, te=tool_enum: self.set_active_tool(te))
+            fog_rail_layout.addWidget(f_btn)
+        self.fog_brush_btn.setChecked(True)
+        fog_rail_layout.addStretch(1)
+
+        self.left_rail_stack.addWidget(seg_rail)
+        self.left_rail_stack.addWidget(fog_rail)
+        self.left_rail_stack.setCurrentIndex(0)
+        rail_outer.addWidget(self.left_rail_stack)
+        body_row.addWidget(rail_container)
 
         # Center stack: Empty state (0) or ViewportWidget (1)
         self.center_stack = QStackedWidget()
@@ -610,6 +704,9 @@ class MainWindow(QMainWindow):
         self.viewport.rect_modified.connect(self._on_viewport_rect_modified)
         self.viewport.shape_drawn.connect(self._on_viewport_shape_drawn)
         self.viewport.cut_drawn.connect(self._on_viewport_cut_drawn)
+        self.viewport.fog_brush_stroke.connect(self._on_viewport_fog_brush_stroke)
+        self.viewport.fog_cloud_stamped.connect(self._on_viewport_fog_cloud_stamped)
+        self.viewport.fog_circle_drawn.connect(self._on_viewport_fog_circle_drawn)
         self.viewport.segment_selected.connect(self._on_segment_selected)
         self.viewport.file_dropped.connect(self.handle_dropped_file)
         self.viewport.file_dropped_on_segment.connect(self._on_file_dropped_on_segment)
@@ -620,11 +717,13 @@ class MainWindow(QMainWindow):
         self.center_stack.setCurrentIndex(0)
         body_row.addWidget(self.center_stack, stretch=1)
 
-        # Right inspector
+        # Right pane (stacked: 0 = Segment Inspector, 1 = Fog Mask Panel)
         inspector_frame = QFrame()
         inspector_frame.setObjectName("rightInspectorPane")
         insp_layout = QVBoxLayout(inspector_frame)
         insp_layout.setContentsMargins(0, 0, 0, 0)
+        self.right_pane_stack = QStackedWidget()
+
         self.inspector = InspectorWidget()
         self.inspector.rect_committed.connect(self._on_inspector_rect_committed)
         self.inspector.duplicate_requested.connect(self._on_inspector_duplicate_requested)
@@ -635,7 +734,24 @@ class MainWindow(QMainWindow):
         self.inspector.constraints_changed.connect(self._on_inspector_constraints_changed)
         self.inspector.roi_toggle_requested.connect(self._on_roi_toggle_requested)
         self.inspector.roi_clear_requested.connect(self._on_roi_clear_requested)
-        insp_layout.addWidget(self.inspector)
+
+        self.fog_panel = FogPanelWidget()
+        self.fog_panel.brush_size_changed.connect(self._on_fog_brush_size_changed)
+        self.fog_panel.morph_requested.connect(self._on_fog_morph_requested)
+        self.fog_panel.auto_mask_requested.connect(self._on_fog_auto_mask_requested)
+        self.fog_panel.clear_mask_requested.connect(self._on_fog_clear_mask_requested)
+        self.fog_panel.fog_visibility_changed.connect(self._on_fog_visibility_changed)
+        self.fog_panel.view_mode_changed.connect(self._on_fog_view_mode_changed)
+        self.fog_panel.boundary_mode_changed.connect(self._on_fog_boundary_mode_changed)
+        self.fog_panel.export_masked_requested.connect(self._on_fog_export_masked_clicked)
+        self.fog_panel.edit_masked_krita_requested.connect(self._on_fog_edit_krita_clicked)
+        self.fog_panel.reimport_bg_requested.connect(self._on_fog_reimport_bg_clicked)
+        self.fog_panel.export_final_requested.connect(self._on_fog_export_final_clicked)
+
+        self.right_pane_stack.addWidget(self.inspector)
+        self.right_pane_stack.addWidget(self.fog_panel)
+        self.right_pane_stack.setCurrentIndex(0)
+        insp_layout.addWidget(self.right_pane_stack)
         body_row.addWidget(inspector_frame)
 
         root_col.addLayout(body_row, stretch=1)
@@ -677,15 +793,64 @@ class MainWindow(QMainWindow):
             "B": ViewportTool.BEZIER,
             "L": ViewportTool.FREEHAND,
             "C": ViewportTool.CUT,
+            "G": ViewportTool.FOG_BRUSH,
+            "X": ViewportTool.FOG_ERASER,
         }
         self._tool_shortcuts: dict[str, QShortcut] = {}
         for key_str, tool_enum in shortcut_map.items():
             sc = QShortcut(
                 QKeySequence(key_str),
                 self,
-                activated=lambda te=tool_enum: self.set_active_tool(te),
+                activated=lambda te=tool_enum: self._on_tool_shortcut(te),
             )
             self._tool_shortcuts[key_str] = sc
+
+    def _on_tool_shortcut(self, tool: ViewportTool) -> None:
+        if self._workspace_mode == "fog":
+            if tool in self._fog_tool_button_map:
+                self.set_active_tool(tool)
+        else:
+            if tool in self._tool_button_map:
+                self.set_active_tool(tool)
+
+    def set_workspace_mode(self, mode: str) -> None:
+        """Switch between 'segments' (patch/jigsaw) and 'fog' (Foreground Protection) modes."""
+        if mode not in ("segments", "fog"):
+            return
+        if mode == self._workspace_mode:
+            return
+        if self._workspace_mode == "segments":
+            self._last_segment_tool = self.viewport.tool
+        else:
+            self._last_fog_tool = self.viewport.tool
+
+        self._workspace_mode = mode
+        is_fog = mode == "fog"
+        self.mode_segments_btn.setChecked(not is_fog)
+        self.mode_fog_btn.setChecked(is_fog)
+        self.left_rail_stack.setCurrentIndex(1 if is_fog else 0)
+        self.right_pane_stack.setCurrentIndex(1 if is_fog else 0)
+        self.viewport.set_fog_mode(is_fog)
+        self.viewport.set_fog_brush_radius(float(self.fog_panel.brush_size_spin.value()))
+
+        next_tool = self._last_fog_tool if is_fog else self._last_segment_tool
+        self.set_active_tool(next_tool)
+
+        if self.controller.is_open:
+            if is_fog:
+                if self.controller.base_raster is None:
+                    self.show_error(
+                        "Fog Mask mode requires the original base image (unavailable in "
+                        "base-free reconstruction mode).",
+                        ErrorCode.E_CORRUPT_FILE,
+                    )
+                else:
+                    self.controller.ensure_fog_mask()
+                    self._refresh_fog_display(fit=False)
+            elif self.controller.composite_raster is not None:
+                self.viewport.set_raster(self.controller.composite_raster, fit=False)
+        self._sync_fog_panel_ui()
+        self._refresh_action_states()
 
     def inspector_clear_error_safe(self) -> None:
         if hasattr(self, "inspector"):
@@ -699,6 +864,8 @@ class MainWindow(QMainWindow):
     def _sync_tool_buttons(self, tool: ViewportTool | str) -> None:
         t = ViewportTool(tool)
         for te, btn in self._tool_button_map.items():
+            btn.setChecked(te == t)
+        for te, btn in self._fog_tool_button_map.items():
             btn.setChecked(te == t)
 
     def show_error(self, message: str, code: ErrorCode | None = None) -> None:
@@ -745,9 +912,15 @@ class MainWindow(QMainWindow):
 
         self._selected_id = None
         self.center_stack.setCurrentWidget(self.viewport)
-        self.viewport.set_raster(self.controller.composite_raster, fit=True)
         self.inspector.set_document_open(True)
+        self.fog_panel.set_document_open(True)
+        if self._workspace_mode == "fog":
+            self.controller.ensure_fog_mask()
+            self.viewport.set_raster(self.controller.get_fog_display_raster(), fit=True)
+        else:
+            self.viewport.set_raster(self.controller.composite_raster, fit=True)
         self._sync_segments_ui()
+        self._sync_fog_panel_ui()
 
         cw, ch = manifest.canvas.width, manifest.canvas.height
         self.canvas_size_label.setText(f"Canvas: {cw}×{ch}")
@@ -779,9 +952,14 @@ class MainWindow(QMainWindow):
         assert self.controller.composite_raster is not None
         self._selected_id = manifest.segments[-1].id if manifest.segments else None
         self.center_stack.setCurrentWidget(self.viewport)
-        self.viewport.set_raster(self.controller.composite_raster, fit=True)
         self.inspector.set_document_open(True)
+        self.fog_panel.set_document_open(self.controller.base_raster is not None)
+        if self._workspace_mode == "fog" and self.controller.base_raster is not None:
+            self.viewport.set_raster(self.controller.get_fog_display_raster(), fit=True)
+        else:
+            self.viewport.set_raster(self.controller.composite_raster, fit=True)
         self._sync_segments_ui()
+        self._sync_fog_panel_ui()
 
         cw, ch = manifest.canvas.width, manifest.canvas.height
         self.canvas_size_label.setText(f"Canvas: {cw}×{ch}")
@@ -1170,11 +1348,14 @@ class MainWindow(QMainWindow):
             return False
         self.dismiss_error()
         dirty = self.controller.undo()
-        if dirty is not None and self.controller.composite_raster is not None:
+        if self._workspace_mode == "fog" and self.controller.base_raster is not None:
+            self._refresh_fog_display(fit=False)
+        elif dirty is not None and self.controller.composite_raster is not None:
             self.viewport.update_region(dirty, self.controller.composite_raster)
         self._sync_segments_ui()
+        self._sync_fog_panel_ui()
         self._refresh_action_states()
-        self.toast.show_toast("Undid last replacement")
+        self.toast.show_toast("Undid last action")
         return dirty is not None
 
     def perform_redo(self) -> bool:
@@ -1182,17 +1363,21 @@ class MainWindow(QMainWindow):
             return False
         self.dismiss_error()
         dirty = self.controller.redo()
-        if dirty is not None and self.controller.composite_raster is not None:
+        if self._workspace_mode == "fog" and self.controller.base_raster is not None:
+            self._refresh_fog_display(fit=False)
+        elif dirty is not None and self.controller.composite_raster is not None:
             self.viewport.update_region(dirty, self.controller.composite_raster)
         self._sync_segments_ui()
+        self._sync_fog_panel_ui()
         self._refresh_action_states()
-        self.toast.show_toast("Redid replacement")
+        self.toast.show_toast("Redid action")
         return dirty is not None
 
     def handle_dropped_file(self, local_path: str) -> None:
         path = Path(local_path)
         if (
-            self.controller.is_open
+            self._workspace_mode == "segments"
+            and self.controller.is_open
             and self._selected_id is not None
             and path.suffix.lower() == ".png"
         ):
@@ -1423,6 +1608,9 @@ class MainWindow(QMainWindow):
     def _on_export_image_clicked(self) -> None:
         if not self.controller.is_open:
             return
+        if self._workspace_mode == "fog" and self.controller.base_raster is not None:
+            self._on_fog_export_final_clicked()
+            return
         stem = "exported"
         if (
             self.controller.manifest is not None
@@ -1461,6 +1649,9 @@ class MainWindow(QMainWindow):
             self.zoom_label.setText(f"Zoom: {pct:.1f}%")
 
     def _on_viewport_rect_drawn(self, rect: RectI) -> None:
+        if self._workspace_mode == "fog":
+            self.apply_fog_shape("rect", rect.to_dict())
+            return
         self.add_rect_segment(rect)
 
     def _on_viewport_shape_drawn(
@@ -1468,7 +1659,336 @@ class MainWindow(QMainWindow):
         kind: SegmentKind,
         geometry: dict[str, Any],
     ) -> None:
+        if self._workspace_mode == "fog":
+            kind_map = {
+                SegmentKind.ELLIPSE: "ellipse",
+                SegmentKind.POLYGON: "polygon",
+                SegmentKind.FREEHAND: "freehand",
+            }
+            fog_kind = kind_map.get(kind)
+            if fog_kind is not None:
+                self.apply_fog_shape(fog_kind, geometry)
+            return
         self.add_vector_segment(kind, geometry)
+
+    def _on_viewport_fog_brush_stroke(
+        self,
+        points: list[tuple[float, float]],
+        radius_px: float,
+        erase: bool,
+    ) -> None:
+        self.apply_fog_brush(points, radius_px, erase=erase)
+
+    def _on_viewport_fog_cloud_stamped(self, cx: float, cy: float, radius_px: float) -> None:
+        self.apply_fog_shape("cloud", {"cx": cx, "cy": cy, "radius": radius_px})
+
+    def _on_viewport_fog_circle_drawn(self, cx: float, cy: float, radius_px: float) -> None:
+        self.apply_fog_shape("circle", {"cx": cx, "cy": cy, "radius": radius_px})
+
+    # --- Foreground Protection / Fog Masking helpers & callbacks ---
+
+    def _sync_fog_panel_ui(self) -> None:
+        has_base = self.controller.is_open and self.controller.base_raster is not None
+        self.fog_panel.set_document_open(has_base)
+        if not has_base or self.controller.manifest is None:
+            self.fog_panel.sync_state(
+                protected_px=0,
+                total_px=0,
+                has_edited_bg=False,
+                fog_visible=True,
+                view_mode="fog_preview",
+                blend_enabled=False,
+                blend_radius_px=0,
+            )
+            return
+        cw = self.controller.manifest.canvas.width
+        ch = self.controller.manifest.canvas.height
+        protected_px = (
+            int(np.count_nonzero(self.controller.fog_mask))
+            if self.controller.fog_mask is not None
+            else 0
+        )
+        self.fog_panel.sync_state(
+            protected_px=protected_px,
+            total_px=cw * ch,
+            has_edited_bg=self.controller.fog_edited_bg is not None,
+            fog_visible=self.controller.fog_visible,
+            view_mode=self.controller.fog_view_mode,
+            blend_enabled=self.controller.fog_blend_enabled,
+            blend_radius_px=self.controller.fog_blend_radius_px,
+        )
+
+    def _refresh_fog_display(self, *, fit: bool = False) -> None:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return
+        if self._workspace_mode == "fog":
+            disp = self.controller.get_fog_display_raster()
+            self.viewport.set_raster(disp, fit=fit)
+        self._sync_fog_panel_ui()
+        self._refresh_action_states()
+
+    def apply_fog_brush(
+        self,
+        points: list[tuple[float, float]] | list[list[float]],
+        radius_px: float,
+        *,
+        erase: bool = False,
+    ) -> bool:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return False
+        self.dismiss_error()
+        try:
+            self.controller.apply_fog_brush(points, radius_px, erase=erase)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return False
+        self._refresh_fog_display(fit=False)
+        return True
+
+    def apply_fog_shape(
+        self,
+        kind: str,
+        geometry: dict[str, Any],
+        *,
+        erase: bool = False,
+    ) -> bool:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return False
+        self.dismiss_error()
+        try:
+            self.controller.apply_fog_shape(kind, geometry, erase=erase)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return False
+        self._refresh_fog_display(fit=False)
+        return True
+
+    def _on_fog_brush_size_changed(self, radius_px: int) -> None:
+        self.viewport.set_fog_brush_radius(float(radius_px))
+
+    def _on_fog_morph_requested(self, delta_px: int) -> None:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return
+        self.dismiss_error()
+        try:
+            self.controller.morph_fog_mask(delta_px)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return
+        self._refresh_fog_display(fit=False)
+        verb = "Expanded" if delta_px > 0 else "Contracted"
+        self.toast.show_toast(f"{verb} protection mask by {abs(delta_px)} px")
+
+    def _on_fog_auto_mask_requested(self, sensitivity: float) -> None:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return
+        self.dismiss_error()
+        try:
+            mask = self.controller.auto_segment_fog_subject(sensitivity=sensitivity)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return
+        self._refresh_fog_display(fit=False)
+        px = int(np.count_nonzero(mask))
+        self.toast.show_toast(
+            f"Auto-masked {px:,} px (offline heuristic; refine fine edges with Brush/Eraser)"
+        )
+
+    def _on_fog_clear_mask_requested(self) -> None:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return
+        self.dismiss_error()
+        self.controller.clear_fog_mask()
+        self._refresh_fog_display(fit=False)
+        self.toast.show_toast("Cleared foreground protection mask")
+
+    def _on_fog_visibility_changed(self, visible: bool) -> None:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return
+        self.controller.set_fog_visible(visible)
+        self._refresh_fog_display(fit=False)
+
+    def _on_fog_view_mode_changed(self, view_mode: str) -> None:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return
+        try:
+            self.controller.set_fog_view_mode(view_mode)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return
+        self._refresh_fog_display(fit=False)
+
+    def _on_fog_boundary_mode_changed(self, enabled: bool, radius_px: int) -> None:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return
+        self.controller.set_fog_blending(enabled, radius_px)
+        self._refresh_fog_display(fit=False)
+
+    def _fog_default_stem(self) -> str:
+        if (
+            self.controller.manifest is not None
+            and self.controller.manifest.base is not None
+            and self.controller.manifest.base.source_filename
+        ):
+            return Path(self.controller.manifest.base.source_filename).stem
+        return "canvas"
+
+    def export_fog_masked_to(self, out_path: Path | str) -> Path | None:
+        self.dismiss_error()
+        try:
+            saved = self.controller.export_fog_masked_image(out_path)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return None
+        self.toast.show_toast(f"Exported opaque-white fog-masked PNG to {saved.name}")
+        return saved
+
+    def export_fog_final_to(self, out_path: Path | str) -> Path | None:
+        self.dismiss_error()
+        try:
+            saved = self.controller.export_fog_reconstructed_image(out_path)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return None
+        self.toast.show_toast(f"Exported final reconstructed PNG to {saved.name}")
+        return saved
+
+    def _on_fog_export_masked_clicked(self) -> None:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return
+        default_out = str(self.ensure_output_dir() / f"{self._fog_default_stem()}_fog_masked.png")
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Opaque-White Masked PNG",
+            default_out,
+            "PNG Image (*.png)",
+        )
+        if file_path:
+            self.export_fog_masked_to(file_path)
+
+    def _on_fog_edit_krita_clicked(self) -> None:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return
+        krita_exe = detect_krita_path()
+        if krita_exe is None:
+            self.show_error(
+                "Krita was not found in B:\\apps\\Krita, Program Files, AppData, or PATH. "
+                "Use 'Export opaque-white masked PNG' and 'Reimport edited background…'."
+            )
+            return
+        target = self.ensure_output_dir() / f"{self._fog_default_stem()}_fog_masked.png"
+        saved = self.export_fog_masked_to(target)
+        if saved is None:
+            return
+        if self._fog_watcher is None:
+            self._fog_watcher = PieceFileWatcher(parent=self)
+            self._fog_watcher.file_saved.connect(self._on_watched_fog_bg_saved)
+        self._fog_watcher.watch(saved)
+        try:
+            launch_krita(krita_exe, saved)
+            self.toast.show_toast(
+                f"Opened {saved.name} in Krita (watching for background saves)"
+            )
+        except OSError as exc:
+            self.show_error(f"Could not start Krita ({krita_exe}): {exc}")
+
+    def _on_watched_fog_bg_saved(self, saved_path: str) -> None:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return
+        self.trigger_fog_reimport_dialog(saved_path, modal=True)
+
+    def prepare_fog_reimport_dialog(
+        self,
+        png_path: Path | str,
+    ) -> tuple[FogReimportDialog, CanonicalRaster] | None:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return None
+        self.dismiss_error()
+        src = Path(png_path)
+        try:
+            candidate, stats = self.controller.prepare_fog_background_reimport(src)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return None
+
+        from comix_imgedit.core.fog_mask import reconstruct_with_fog_protection
+
+        before = self.controller.get_fog_reconstructed_raster()
+        mask = self.controller.ensure_fog_mask()
+        after = reconstruct_with_fog_protection(
+            self.controller.base_raster.data,
+            candidate.data,
+            mask,
+            blend_enabled=self.controller.fog_blend_enabled,
+            blend_radius_px=self.controller.fog_blend_radius_px,
+        )
+        dlg = FogReimportDialog(
+            before_raster=before,
+            after_raster=after,
+            stats=stats,
+            source_name=src.name,
+            blend_enabled=self.controller.fog_blend_enabled,
+            blend_radius_px=self.controller.fog_blend_radius_px,
+            parent=self,
+        )
+
+        def _apply_bg() -> None:
+            try:
+                self.controller.apply_fog_background_reimport(candidate, src.name)
+            except ComixError as exc:
+                self.show_comix_error(exc)
+                return
+            self._refresh_fog_display(fit=False)
+            self.toast.show_toast(
+                f"Applied edited background from {src.name} "
+                f"({stats.changed_background_px:,} bg px updated; "
+                f"{stats.protected_px:,} protected FG px preserved)"
+            )
+
+        dlg.accepted.connect(_apply_bg)
+        self.last_fog_reimport_dialog = dlg
+        return dlg, candidate
+
+    def trigger_fog_reimport_dialog(
+        self,
+        png_path: Path | str,
+        *,
+        modal: bool = True,
+    ) -> FogReimportDialog | bool | None:
+        prepared = self.prepare_fog_reimport_dialog(png_path)
+        if prepared is None:
+            return False if modal else None
+        dlg, _cand = prepared
+        if modal:
+            code = dlg.exec()
+            return code == int(QDialog.DialogCode.Accepted)
+        dlg.show()
+        return dlg
+
+    def _on_fog_reimport_bg_clicked(self) -> None:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Reimport Edited Background PNG",
+            str(self._output_dir),
+            "PNG Image (*.png)",
+        )
+        if file_path:
+            self.trigger_fog_reimport_dialog(file_path, modal=True)
+
+    def _on_fog_export_final_clicked(self) -> None:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return
+        default_out = str(self.ensure_output_dir() / f"{self._fog_default_stem()}_fog_final.png")
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Final Reconstructed PNG",
+            default_out,
+            "PNG Image (*.png)",
+        )
+        if file_path:
+            self.export_fog_final_to(file_path)
 
     def _on_viewport_cut_drawn(
         self,
@@ -1641,6 +2161,8 @@ class MainWindow(QMainWindow):
         for w in self._piece_watchers.values():
             w.stop()
         self._piece_watchers.clear()
+        if self._fog_watcher is not None:
+            self._fog_watcher.stop()
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         mime = event.mimeData()

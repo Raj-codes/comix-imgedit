@@ -4,13 +4,14 @@
   <img src="assets/comix-fix.png" alt="Comix Fix icon" width="72" />
 </p>
 
-Windows-first, offline desktop app for cutting images into pixel-exact segments (rectangles, squares, ellipses, polygons, Bézier curves), editing pieces in Krita or any external editor, and reinserting them with zero manual alignment.
+Windows-first, offline desktop app for cutting images into pixel-exact segments (rectangles, squares, ellipses, polygons, Bézier curves) and protecting foreground subjects with non-destructive **Fog Masking** — edit pieces or backgrounds in Krita or any external editor and reinsert them with zero manual alignment.
 
 ## Screenshots
 
 ![Main window — rectangular Eyes selection ready to export](docs/screenshots/main_window.png)
 ![Replace review — in-context diff heatmap and validation before applying](docs/screenshots/replace_review.png)
 ![Multi-segment portrait retouching — rectangles, squares, and curved cheek patch](docs/screenshots/batch_segments.png)
+![Foreground Protection / Fog Masking — frosted editing preview protecting subject while exporting opaque-white mask for background editing](docs/screenshots/fog_mask.png)
 ![Manifest-only reconstruction coverage report](docs/screenshots/reconstruction_coverage.png)
 
 ## Quick Start
@@ -44,6 +45,14 @@ $env:QT_QPA_PLATFORM = "offscreen"
 4. **Edit & Save** in your external editor without changing canvas dimensions, then click **Replace…** (or drop the edited PNG onto the segment / let the Krita watcher open **Replace review** automatically). Inspect A/B (`Tab`), Swipe, or Diff heatmap, then click **Apply**.
 5. **Export image** to write the lossless full-canvas PNG (pixels outside the mask remain bit-identical), or save `.cxproj/` / `.cxpz` bundles for multi-piece batch editing and base-free reconstruction.
 
+## Foreground Protection / Fog Masking
+
+1. Switch to **Fog Mask** mode on the top bar (`Segments` | `Fog Mask`) to conceal foreground subjects non-destructively using **Brush (`G`)**, **Eraser (`X`)**, **Circle**, **Ellipse**, **Cloud Stamp**, **Polygon**, **Freehand**, **Rect**, **Expand / Contract**, or offline **Auto-mask subject**.
+2. Toggle **Show Fog** or switch between **Fog Preview** (frosted editing veil + cyan contour), **Opaque Export** (exact solid white preview), **Original**, and **Reconstructed**.
+3. Click **Export opaque-white masked PNG** (or **Edit masked PNG in Krita**) — writes a lossless native-size PNG with protected pixels filled strictly with opaque white `(255, 255, 255, 255)` (no concealed foreground RGB/alpha leaked).
+4. Edit the visible background externally, then click **Reimport edited background…** (validates exact dimensions & orientation; previews Before/After `Tab` and Diff heatmap).
+5. Disable **Show Fog** / switch to **Reconstructed** and click **Export final reconstructed PNG** — restores the exact original protected foreground over the edited background (default **Exact preservation** mode is pixel-identical; optional **Boundary blend** softens the inner edge). White export fog is never baked into the final image, and `.cxproj`/`.cxpz` saves retain all mask and background state.
+
 ## Documentation
 
 - User & Krita guide: [howtouse.md](howtouse.md)
@@ -59,3 +68,4 @@ $env:QT_QPA_PLATFORM = "offscreen"
 - External editors may crop, resize, drop alpha, strip `tEXt` metadata, or discard RGB under `alpha == 0`; the app detects and rejects/flags mismatches rather than silently repairing them.
 - JPEG sources are decoded once into `base.png`; other decoders may yield slightly different pixels.
 - Canvases above ~16k×16k are untested. Batch ID matching is case-insensitive with lowercase IDs (`s0001`).
+- Offline **Auto-mask subject** uses a local border-contrast/alpha heuristic with zero model downloads; refine fine hair or translucent edges manually with Brush/Eraser, and use Boundary blend only when soft transitions are desired (neither mode invents background pixels behind the foreground).
