@@ -411,8 +411,85 @@ class GeneratorSpec:
 
 
 @dataclass
+class FogMaskEntry:
+    """One independently managed foreground protection / fog mask layer."""
+
+    id: str
+    name: str
+    active: bool = True
+    mask_path: str | None = None
+    mask_sha256: str | None = None
+    area_px: int = 0
+    operations: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "active": bool(self.active),
+            "mask_path": self.mask_path,
+            "mask_sha256": self.mask_sha256,
+            "area_px": int(self.area_px),
+            "operations": list(self.operations),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> FogMaskEntry:
+        return cls(
+            id=str(data["id"]),
+            name=str(data.get("name", data["id"])),
+            active=bool(data.get("active", True)),
+            mask_path=data.get("mask_path"),
+            mask_sha256=data.get("mask_sha256"),
+            area_px=int(data.get("area_px", 0)),
+            operations=list(data.get("operations", [])),
+        )
+
+
+@dataclass
+class FogExportSnapshot:
+    """Immutable protection geometry recorded at the moment a fog-masked PNG was exported."""
+
+    export_id: str
+    mask_ids: list[str] = field(default_factory=list)
+    mask_path: str | None = None
+    mask_sha256: str | None = None
+    area_px: int = 0
+    exported_to: str | None = None
+    exported_at: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "export_id": self.export_id,
+            "mask_ids": list(self.mask_ids),
+            "mask_path": self.mask_path,
+            "mask_sha256": self.mask_sha256,
+            "area_px": int(self.area_px),
+            "exported_to": self.exported_to,
+            "exported_at": self.exported_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> FogExportSnapshot:
+        return cls(
+            export_id=str(data["export_id"]),
+            mask_ids=[str(m) for m in data.get("mask_ids", [])],
+            mask_path=data.get("mask_path"),
+            mask_sha256=data.get("mask_sha256"),
+            area_px=int(data.get("area_px", 0)),
+            exported_to=data.get("exported_to"),
+            exported_at=data.get("exported_at"),
+        )
+
+
+@dataclass
 class FogMaskSpec:
-    """Persistent non-destructive foreground protection / fog mask metadata."""
+    """Persistent non-destructive foreground protection / fog mask metadata.
+
+    Backward compatible with legacy single-mask manifests (``mask_path``) while
+    supporting multiple independent masks (``masks``) and immutable export
+    protection snapshots (``export_snapshots``).
+    """
 
     enabled: bool = True
     mask_path: str | None = None
@@ -423,9 +500,34 @@ class FogMaskSpec:
     blend_radius_px: int = 0
     view_mode: str = "fog_preview"
     operations: list[dict[str, Any]] = field(default_factory=list)
+    next_mask_seq: int = 1
+    selected_mask_id: str | None = None
+    masks: list[FogMaskEntry] = field(default_factory=list)
+    export_snapshots: list[FogExportSnapshot] = field(default_factory=list)
+    last_export_id: str | None = None
+    applied_export_id: str | None = None
+    applied_protection_mask_path: str | None = None
+
+    def allocate_mask_id(self) -> tuple[str, str]:
+        seq = int(self.next_mask_seq)
+        self.next_mask_seq = seq + 1
+        return f"fog{seq}", f"Fog {seq}"
+
+    def get_mask_entry(self, mask_id: str) -> FogMaskEntry | None:
+        mid = mask_id.lower()
+        for entry in self.masks:
+            if entry.id.lower() == mid:
+                return entry
+        return None
+
+    def get_export_snapshot(self, export_id: str) -> FogExportSnapshot | None:
+        for snap in self.export_snapshots:
+            if snap.export_id == export_id:
+                return snap
+        return None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "enabled": bool(self.enabled),
             "mask_path": self.mask_path,
             "mask_sha256": self.mask_sha256,
@@ -437,13 +539,29 @@ class FogMaskSpec:
             "blend_radius_px": int(self.blend_radius_px),
             "view_mode": str(self.view_mode),
             "operations": list(self.operations),
+            "next_mask_seq": int(self.next_mask_seq),
+            "selected_mask_id": self.selected_mask_id,
+            "masks": [m.to_dict() for m in self.masks],
+            "export_snapshots": [s.to_dict() for s in self.export_snapshots],
+            "last_export_id": self.last_export_id,
+            "applied_export_id": self.applied_export_id,
+            "applied_protection_mask_path": self.applied_protection_mask_path,
         }
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> FogMaskSpec | None:
         if data is None:
             return None
         bg = data.get("edited_background")
+        raw_masks = data.get("masks") or []
+        masks = [FogMaskEntry.from_dict(m) for m in raw_masks if isinstance(m, dict)]
+        raw_snaps = data.get("export_snapshots") or []
+        snaps = [FogExportSnapshot.from_dict(s) for s in raw_snaps if isinstance(s, dict)]
+        inferred_seq = max((len(masks) + 1), 1)
+        for m in masks:
+            if m.id.startswith("fog") and m.id[3:].isdigit():
+                inferred_seq = max(inferred_seq, int(m.id[3:]) + 1)
         return cls(
             enabled=bool(data.get("enabled", True)),
             mask_path=data.get("mask_path"),
@@ -454,6 +572,13 @@ class FogMaskSpec:
             blend_radius_px=int(data.get("blend_radius_px", 0)),
             view_mode=str(data.get("view_mode", "fog_preview")),
             operations=list(data.get("operations", [])),
+            next_mask_seq=max(int(data.get("next_mask_seq", inferred_seq)), inferred_seq),
+            selected_mask_id=data.get("selected_mask_id"),
+            masks=masks,
+            export_snapshots=snaps,
+            last_export_id=data.get("last_export_id"),
+            applied_export_id=data.get("applied_export_id"),
+            applied_protection_mask_path=data.get("applied_protection_mask_path"),
         )
 
 

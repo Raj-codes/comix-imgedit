@@ -261,6 +261,59 @@ def _run_self_test(window, app, out_json: Path | None) -> int:
         )
         checks["segment_resizer_roundtrip"] = "ok"
 
+        # 9. Segment deletion (keep vs discard + undo/redo)
+        del_ids = window.delete_segments_by_ids([rseg.id], keep_replacement_pixels=False)
+        assert del_ids == [rseg.id] and len(window.controller.manifest.segments) == 0
+        assert engine.rasters_equal(window.controller.composite_raster, arr, "strict")
+        assert window.perform_undo()
+        assert len(window.controller.manifest.segments) == 1
+        assert np.all(
+            window.controller.composite_raster[20:56, 24:72]
+            == np.array([220, 80, 140, 255], dtype=np.uint8)
+        )
+        window.delete_segments_by_ids([rseg.id], keep_replacement_pixels=True)
+        assert len(window.controller.manifest.segments) == 0
+        assert np.all(
+            window.controller.composite_raster[20:56, 24:72]
+            == np.array([220, 80, 140, 255], dtype=np.uint8)
+        )
+        assert window.perform_undo()
+        assert engine.rasters_equal(window.controller.base_raster.data, arr, "strict")
+        checks["segment_deletion_keep_discard_undo"] = "ok"
+
+        # 10. Multi-fog masks + export snapshot retention + Fog BG resize reimport
+        window.open_image_path(img_path)
+        window.set_workspace_mode("fog")
+        f1 = window.controller.get_fog_mask_entries()[0]
+        assert f1.name == "Fog 1"
+        window.apply_fog_shape("rect", {"x": 20, "y": 20, "w": 40, "h": 40})
+        f2 = window.controller.add_fog_mask()
+        assert f2.name == "Fog 2"
+        window.apply_fog_shape("rect", {"x": 140, "y": 80, "w": 40, "h": 40})
+
+        # Export ONLY Fog 1, then deactivate Fog 1 so only Fog 2 is active
+        f1_exp_path = tmp / "fog1_only.png"
+        assert window.export_fog_masked_to(f1_exp_path, scope="multi", mask_ids=[f1.id])
+        window.controller.set_fog_mask_active(f1.id, False)
+
+        # Create a different-size externally edited background (e.g. 2x resolution 512x384)
+        big_bg = np.full((384, 512, 4), [35, 160, 95, 255], dtype=np.uint8)
+        big_bg_path = tmp / "big_bg_edit.png"
+        codec.save_png(big_bg, big_bg_path)
+
+        assert window.open_fog_background_in_resizer(big_bg_path)
+        assert window.workspace_mode == "resizer"
+        assert window.segment_resizer.is_fog_bg_target
+        assert window.apply_resizer_as_fog_background()
+        app.processEvents()
+        assert window.workspace_mode == "fog"
+        recon = window.controller.get_fog_reconstructed_raster()
+        # Even though Fog 1 was deactivated after export, Fog 1's export geometry is preserved!
+        assert np.array_equal(recon[20:60, 20:60], arr[20:60, 20:60])
+        # Fog 2's area was NOT in the Fog 1 export, so it receives the edited resized background!
+        assert np.all(recon[80:120, 140:180] == np.array([35, 160, 95, 255], dtype=np.uint8))
+        checks["multi_fog_and_fog_bg_resize_reimport"] = "ok"
+
     payload = {
         "status": "PASS",
         "frozen": bool(getattr(sys, "frozen", False)),

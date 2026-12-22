@@ -91,7 +91,46 @@
         "blend_enabled": { "type": "boolean" },
         "blend_radius_px": { "type": "integer", "minimum": 0 },
         "view_mode": { "enum": ["fog_preview", "export_preview", "original", "reconstructed"] },
-        "operations": { "type": "array", "items": { "type": "object" } }
+        "operations": { "type": "array", "items": { "type": "object" } },
+        "next_mask_seq": { "type": "integer", "minimum": 1 },
+        "selected_mask_id": { "type": ["string", "null"] },
+        "masks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["id", "name"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "name": { "type": "string" },
+              "active": { "type": "boolean" },
+              "mask_path": { "$ref": "#/$defs/relPathOrNull" },
+              "mask_sha256": { "type": ["string", "null"] },
+              "area_px": { "type": "integer", "minimum": 0 },
+              "operations": { "type": "array", "items": { "type": "object" } }
+            }
+          }
+        },
+        "export_snapshots": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["export_id"],
+            "properties": {
+              "export_id": { "type": "string", "minLength": 1 },
+              "mask_ids": { "type": "array", "items": { "type": "string" } },
+              "mask_path": { "$ref": "#/$defs/relPathOrNull" },
+              "mask_sha256": { "type": ["string", "null"] },
+              "area_px": { "type": "integer", "minimum": 0 },
+              "exported_to": { "type": ["string", "null"] },
+              "exported_at": { "type": ["string", "null"] }
+            }
+          }
+        },
+        "last_export_id": { "type": ["string", "null"] },
+        "applied_export_id": { "type": ["string", "null"] },
+        "applied_protection_mask_path": { "$ref": "#/$defs/relPathOrNull" }
       }
     },
     "next_segment_seq": { "type": "integer", "minimum": 1 },

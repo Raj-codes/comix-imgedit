@@ -39,6 +39,7 @@ from comix_imgedit.contracts import (
     SegmentKind,
     SegmentRecord,
 )
+from comix_imgedit.core.fog_mask import reconstruct_with_fog_protection
 from comix_imgedit.core.resizer import (
     MAX_RESIZE_DIM,
     CropAnchor,
@@ -49,6 +50,8 @@ from comix_imgedit.core.resizer import (
 )
 from comix_imgedit.ui.tool_icons import make_tool_icon
 from comix_imgedit.ui.viewport import SUPPORTED_DROP_EXTS
+
+FOG_BG_TARGET_ID = "__fog_bg__"
 
 
 def _make_checker_brush(tile_px: int = 10) -> QBrush:
@@ -266,6 +269,7 @@ class SegmentResizerWidget(QWidget):
     file_dropped = Signal(str)
     save_resized_requested = Signal()
     replace_segment_requested = Signal(str)
+    apply_fog_bg_requested = Signal(object)
     segment_choice_changed = Signal(str)
     resize_error = Signal(object)
 
@@ -279,6 +283,12 @@ class SegmentResizerWidget(QWidget):
         self._segments: list[SegmentRecord] = []
         self._masks: dict[str, np.ndarray] = {}
         self._target_seg_id: str | None = None
+        self._canvas_size: tuple[int, int] | None = None
+        self._fog_base_raster: np.ndarray | None = None
+        self._fog_protection_mask: np.ndarray | None = None
+        self._fog_blend_enabled: bool = False
+        self._fog_blend_radius_px: int = 0
+        self._pending_fog_export_id: str | None = None
         self._syncing = False
 
         root = QHBoxLayout(self)
@@ -603,7 +613,59 @@ class SegmentResizerWidget(QWidget):
 
     @property
     def target_segment_id(self) -> str | None:
+        if self._target_seg_id == FOG_BG_TARGET_ID:
+            return None
         return self._target_seg_id
+
+    @property
+    def is_fog_bg_target(self) -> bool:
+        return self._target_seg_id == FOG_BG_TARGET_ID and self._canvas_size is not None
+
+    @property
+    def pending_fog_export_id(self) -> str | None:
+        return self._pending_fog_export_id
+
+    def sync_fog_context(
+        self,
+        *,
+        canvas_size: tuple[int, int] | None,
+        base_raster: np.ndarray | None,
+        protection_mask: np.ndarray | None,
+        blend_enabled: bool = False,
+        blend_radius_px: int = 0,
+    ) -> None:
+        """Supply base canvas & active/export protection mask for Fog Background resizing."""
+        self._canvas_size = canvas_size
+        self._fog_base_raster = base_raster
+        self._fog_protection_mask = protection_mask
+        self._fog_blend_enabled = bool(blend_enabled)
+        self._fog_blend_radius_px = int(blend_radius_px)
+        if self.is_fog_bg_target and canvas_size is not None and self.auto_match_check.isChecked():
+            self._syncing = True
+            try:
+                self.width_spin.setValue(canvas_size[0])
+                self.height_spin.setValue(canvas_size[1])
+            finally:
+                self._syncing = False
+        self._recompute_preview()
+
+    def set_target_fog_background(self, *, export_id: str | None = None) -> bool:
+        """Switch target mode to Full Canvas — Fog Background and snap to exact canvas W×H."""
+        if self._canvas_size is None:
+            return False
+        self._pending_fog_export_id = export_id
+        self._target_seg_id = FOG_BG_TARGET_ID
+        self._syncing = True
+        try:
+            idx = self.segment_combo.findData(FOG_BG_TARGET_ID)
+            if idx >= 0:
+                self.segment_combo.setCurrentIndex(idx)
+            self.width_spin.setValue(self._canvas_size[0])
+            self.height_spin.setValue(self._canvas_size[1])
+        finally:
+            self._syncing = False
+        self._recompute_preview()
+        return True
 
     @property
     def fit_mode(self) -> ResizeFitMode:
@@ -627,8 +689,9 @@ class SegmentResizerWidget(QWidget):
             f"<b>{self._source_path.name}</b><br>"
             f"Original: {raster.width}×{raster.height} px (AR {ratio:.2f}:1){icc_tag}"
         )
-        # If no segment is synced, default target dimensions to source size
-        if self._get_target_segment() is None or not self.auto_match_check.isChecked():
+        # If no target is synced, default target dimensions to source size
+        has_target = self.is_fog_bg_target or (self._get_target_segment() is not None)
+        if not has_target or not self.auto_match_check.isChecked():
             self._syncing = True
             try:
                 self.width_spin.setValue(min(MAX_RESIZE_DIM, raster.width))
@@ -643,33 +706,46 @@ class SegmentResizerWidget(QWidget):
         selected_id: str | None,
         masks: dict[str, np.ndarray] | None = None,
     ) -> None:
-        """Synchronize available segments from the active project without losing user edits."""
+        """Synchronize available segments + Full Canvas Fog Background target."""
         self._segments = list(segments)
         self._masks = dict(masks) if masks is not None else {}
+        was_fog_bg = self._target_seg_id == FOG_BG_TARGET_ID
 
         self._syncing = True
         try:
             self.segment_combo.clear()
-            if not self._segments:
-                self.segment_combo.addItem("No segments in project (manual resize)", "")
-                self._target_seg_id = None
-            else:
-                self.segment_combo.addItem("— Manual dimensions (no segment) —", "")
-                sel_idx = 0
-                for idx, seg in enumerate(self._segments, start=1):
-                    er = seg.export_rect
-                    kind_s = seg.kind.value if isinstance(seg.kind, SegmentKind) else str(seg.kind)
-                    label = f"{seg.id} · {seg.name} ({er.w}×{er.h} · {kind_s})"
-                    self.segment_combo.addItem(label, seg.id)
-                    if selected_id and seg.id == selected_id:
-                        sel_idx = idx
-                self.segment_combo.setCurrentIndex(sel_idx)
-                self._target_seg_id = selected_id if sel_idx > 0 else None
+            self.segment_combo.addItem("— Manual dimensions (standalone) —", "")
+            sel_idx = 0
+            if self._canvas_size is not None:
+                cw, ch = self._canvas_size
+                self.segment_combo.addItem(
+                    f"Full Canvas · Fog Background ({cw}×{ch})",
+                    FOG_BG_TARGET_ID,
+                )
+                if was_fog_bg:
+                    sel_idx = 1
 
-            seg = self._get_target_segment()
-            if seg is not None and self.auto_match_check.isChecked():
-                self.width_spin.setValue(seg.export_rect.w)
-                self.height_spin.setValue(seg.export_rect.h)
+            for seg in self._segments:
+                er = seg.export_rect
+                kind_s = seg.kind.value if isinstance(seg.kind, SegmentKind) else str(seg.kind)
+                label = f"{seg.id} · {seg.name} ({er.w}×{er.h} · {kind_s})"
+                self.segment_combo.addItem(label, seg.id)
+                if not was_fog_bg and selected_id and seg.id == selected_id:
+                    sel_idx = self.segment_combo.count() - 1
+
+            self.segment_combo.setCurrentIndex(sel_idx)
+            chosen_data = str(self.segment_combo.currentData() or "")
+            self._target_seg_id = chosen_data or None
+
+            if self.is_fog_bg_target and self._canvas_size is not None:
+                if self.auto_match_check.isChecked():
+                    self.width_spin.setValue(self._canvas_size[0])
+                    self.height_spin.setValue(self._canvas_size[1])
+            else:
+                seg = self._get_target_segment()
+                if seg is not None and self.auto_match_check.isChecked():
+                    self.width_spin.setValue(seg.export_rect.w)
+                    self.height_spin.setValue(seg.export_rect.h)
         finally:
             self._syncing = False
 
@@ -697,7 +773,16 @@ class SegmentResizerWidget(QWidget):
             self.anchor_combo.setCurrentIndex(idx)
 
     def match_target_segment_dimensions(self) -> bool:
-        """Snap target width & height to the exact export_rect of the chosen segment."""
+        """Snap target width & height to the exact selected segment or full canvas (Fog BG)."""
+        if self.is_fog_bg_target and self._canvas_size is not None:
+            self._syncing = True
+            try:
+                self.width_spin.setValue(self._canvas_size[0])
+                self.height_spin.setValue(self._canvas_size[1])
+            finally:
+                self._syncing = False
+            self._recompute_preview()
+            return True
         seg = self._get_target_segment()
         if seg is None:
             return False
@@ -711,7 +796,7 @@ class SegmentResizerWidget(QWidget):
         return True
 
     def _get_target_segment(self) -> SegmentRecord | None:
-        if not self._target_seg_id:
+        if not self._target_seg_id or self._target_seg_id == FOG_BG_TARGET_ID:
             return None
         for seg in self._segments:
             if seg.id == self._target_seg_id:
@@ -730,11 +815,11 @@ class SegmentResizerWidget(QWidget):
             return
         seg_id = str(self.segment_combo.currentData() or "")
         self._target_seg_id = seg_id or None
-        if self._target_seg_id:
+        if self._target_seg_id and self._target_seg_id != FOG_BG_TARGET_ID:
             self.segment_choice_changed.emit(self._target_seg_id)
-            if self.auto_match_check.isChecked():
-                self.match_target_segment_dimensions()
-                return
+        if self._target_seg_id and self.auto_match_check.isChecked():
+            self.match_target_segment_dimensions()
+            return
         self._recompute_preview()
 
     def _on_auto_match_toggled(self, checked: bool) -> None:
@@ -768,12 +853,36 @@ class SegmentResizerWidget(QWidget):
         self._recompute_preview()
 
     def _on_replace_clicked(self) -> None:
+        if self.is_fog_bg_target:
+            assert self._canvas_size is not None
+            if self._last_result is None:
+                self.resize_error.emit(
+                    ComixError(
+                        ErrorCode.E_CORRUPT_FILE,
+                        "Import an external background image before applying.",
+                    )
+                )
+                return
+            cw, ch = self._canvas_size
+            if (self._last_result.target_width, self._last_result.target_height) != (cw, ch):
+                self.resize_error.emit(
+                    ComixError(
+                        ErrorCode.E_SIZE_MISMATCH,
+                        f"Resized background is {self._last_result.target_width}×"
+                        f"{self._last_result.target_height} px; original canvas expects "
+                        f"{cw}×{ch} px. Click 'Match canvas size' first.",
+                    )
+                )
+                return
+            self.apply_fog_bg_requested.emit(self._pending_fog_export_id)
+            return
+
         seg = self._get_target_segment()
         if seg is None:
             self.resize_error.emit(
                 ComixError(
                     ErrorCode.E_UNKNOWN_ID,
-                    "Select a segment in the project before replacing.",
+                    "Select a segment (or Full Canvas Fog Background) before applying.",
                 )
             )
             return
@@ -799,21 +908,52 @@ class SegmentResizerWidget(QWidget):
         self.replace_segment_requested.emit(seg.id)
 
     def _update_controls_state(self) -> None:
+        is_fog_bg = self.is_fog_bg_target
         seg = self._get_target_segment()
         has_src = self._source_raster is not None
         tw = int(self.width_spin.value())
         th = int(self.height_spin.value())
 
-        self.match_segment_btn.setEnabled(seg is not None)
+        self.match_segment_btn.setText(
+            "Match canvas size" if is_fog_bg else "Match selected segment"
+        )
+        self.match_segment_btn.setEnabled(is_fog_bg or seg is not None)
         self.anchor_combo.setEnabled(self._fit_mode != ResizeFitMode.STRETCH)
         self.pad_combo.setEnabled(self._fit_mode == ResizeFitMode.FIT)
         self.save_png_btn.setEnabled(has_src and self._last_result is not None)
-        self.replace_seg_btn.setEnabled(
-            has_src and self._last_result is not None and seg is not None
-        )
-        self.mask_preview_check.setEnabled(seg is not None and seg.kind != SegmentKind.RECT)
 
-        if seg is None:
+        if is_fog_bg:
+            self.replace_seg_btn.setText("Apply as Fog Background")
+            self.replace_seg_btn.setEnabled(has_src and self._last_result is not None)
+            self.mask_preview_check.setText("Preview protected foreground")
+            self.mask_preview_check.setEnabled(
+                self._fog_base_raster is not None and self._fog_protection_mask is not None
+            )
+            self.return_after_replace_check.setText("Switch to Fog Mask tab after apply")
+        else:
+            self.replace_seg_btn.setText("Replace Selected Segment")
+            self.replace_seg_btn.setEnabled(
+                has_src and self._last_result is not None and seg is not None
+            )
+            self.mask_preview_check.setText("Preview segment mask")
+            self.mask_preview_check.setEnabled(seg is not None and seg.kind != SegmentKind.RECT)
+            self.return_after_replace_check.setText("Switch to Segments tab after replace")
+
+        if is_fog_bg and self._canvas_size is not None:
+            cw, ch = self._canvas_size
+            if (tw, th) == (cw, ch):
+                self.match_chip.setText(f"Matches canvas ({cw}×{ch})")
+                self.match_chip.setStyleSheet(
+                    "background: #112e26; color: #6ee7b7; border: 1px solid #1e5c4a; "
+                    "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 600;"
+                )
+            else:
+                self.match_chip.setText(f"≠ canvas ({cw}×{ch})")
+                self.match_chip.setStyleSheet(
+                    "background: #3a2610; color: #fcd34d; border: 1px solid #92400e; "
+                    "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 600;"
+                )
+        elif seg is None:
             self.match_chip.setText("Standalone")
             self.match_chip.setStyleSheet(
                 "background: #242730; color: #9ca3af; border: 1px solid #383c47; "
@@ -861,9 +1001,31 @@ class SegmentResizerWidget(QWidget):
 
         self._last_result = res
         disp = res.raster
-        seg = self._get_target_segment()
-        if seg is not None and self.mask_preview_check.isChecked():
-            disp = _apply_mask_preview_overlay(disp, seg, self._masks.get(seg.id))
+        resized_caption = f"Resized ({res.target_width}×{res.target_height} px)"
+        if (
+            self.is_fog_bg_target
+            and self.mask_preview_check.isChecked()
+            and self._fog_base_raster is not None
+            and self._fog_protection_mask is not None
+            and (res.target_width, res.target_height) == (
+                self._fog_base_raster.shape[1],
+                self._fog_base_raster.shape[0],
+            )
+        ):
+            disp = reconstruct_with_fog_protection(
+                self._fog_base_raster,
+                res.raster,
+                self._fog_protection_mask,
+                blend_enabled=self._fog_blend_enabled,
+                blend_radius_px=self._fog_blend_radius_px,
+            )
+            resized_caption = (
+                f"Reconstructed Preview ({res.target_width}×{res.target_height} px · FG preserved)"
+            )
+        else:
+            seg = self._get_target_segment()
+            if seg is not None and self.mask_preview_check.isChecked():
+                disp = _apply_mask_preview_overlay(disp, seg, self._masks.get(seg.id))
 
         mode_names = {
             ResizeFitMode.FIT: "Fit",
@@ -880,7 +1042,7 @@ class SegmentResizerWidget(QWidget):
             self._source_raster.data,
             disp,
             orig_label=f"Original ({res.source_width}×{res.source_height} px)",
-            resized_label=f"Resized ({res.target_width}×{res.target_height} px)",
+            resized_label=resized_caption,
             nearest_display=(self.resampling_method == ResamplingMethod.NEAREST),
         )
         self._update_controls_state()

@@ -6,21 +6,27 @@ import numpy as np
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QButtonGroup,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
-from comix_imgedit.contracts import FogReimportStats
+from comix_imgedit.contracts import FogMaskEntry, FogReimportStats
 from comix_imgedit.ui.tool_icons import make_tool_icon
 
 
@@ -37,7 +43,14 @@ class FogPanelWidget(QWidget):
     export_masked_requested = Signal()
     edit_masked_krita_requested = Signal()
     reimport_bg_requested = Signal()
+    resize_reimport_bg_requested = Signal()
     export_final_requested = Signal()
+    # Multi-mask management signals
+    add_mask_requested = Signal()
+    mask_selected = Signal(str)
+    mask_active_toggled = Signal(str, bool)
+    rename_mask_requested = Signal(str, str)
+    delete_mask_requested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -46,10 +59,24 @@ class FogPanelWidget(QWidget):
 
         self._document_open = False
         self._syncing = False
+        self._selected_mask_id: str | None = None
 
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
+        content = QWidget()
+        root = QVBoxLayout(content)
         root.setContentsMargins(12, 10, 12, 10)
         root.setSpacing(8)
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
 
         # Header
         hdr_row = QHBoxLayout()
@@ -66,6 +93,61 @@ class FogPanelWidget(QWidget):
         )
         hdr_row.addWidget(self.bg_status_chip)
         root.addLayout(hdr_row)
+
+        # 0. Multiple Independent Fog Masks card
+        masks_box = self._make_card("fogMasksListBox")
+        ml = QVBoxLayout(masks_box)
+        ml.setContentsMargins(10, 8, 10, 8)
+        ml.setSpacing(5)
+
+        m_hdr_row = QHBoxLayout()
+        m_hdr_row.setSpacing(4)
+        m_lbl = QLabel("FOG MASKS")
+        m_lbl.setStyleSheet("color: #9ca3af; font-size: 10px; font-weight: 700;")
+        self.mask_count_lbl = QLabel("0")
+        self.mask_count_lbl.setStyleSheet(
+            "background: #282b33; color: #93c5fd; border-radius: 4px; "
+            "padding: 0px 5px; font-size: 10px; font-weight: 600;"
+        )
+        self.add_mask_btn = QPushButton("+ New")
+        self.add_mask_btn.setStyleSheet("padding: 2px 7px; font-size: 11px;")
+        self.add_mask_btn.setToolTip("Create a new independent fog mask (Fog 1, Fog 2, ...)")
+        self.add_mask_btn.clicked.connect(self.add_mask_requested.emit)
+
+        self.rename_mask_btn = QPushButton("Rename")
+        self.rename_mask_btn.setStyleSheet("padding: 2px 7px; font-size: 11px;")
+        self.rename_mask_btn.clicked.connect(self._on_rename_mask_clicked)
+
+        self.delete_mask_btn = QPushButton("Delete")
+        self.delete_mask_btn.setStyleSheet(
+            "QPushButton { padding: 2px 7px; font-size: 11px; color: #fca5a5; }"
+            "QPushButton:hover:enabled { background: #4c1d22; border-color: #991b1b; }"
+        )
+        self.delete_mask_btn.clicked.connect(self._on_delete_mask_clicked)
+
+        m_hdr_row.addWidget(m_lbl)
+        m_hdr_row.addWidget(self.mask_count_lbl)
+        m_hdr_row.addStretch(1)
+        m_hdr_row.addWidget(self.add_mask_btn)
+        m_hdr_row.addWidget(self.rename_mask_btn)
+        m_hdr_row.addWidget(self.delete_mask_btn)
+        ml.addLayout(m_hdr_row)
+
+        self.mask_list = QListWidget()
+        self.mask_list.setObjectName("fogMaskList")
+        self.mask_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.mask_list.setFixedHeight(98)
+        self.mask_list.setStyleSheet(
+            "QListWidget { background: #16181c; border: 1px solid #2d3039; "
+            "border-radius: 4px; font-size: 11px; color: #e5e7eb; }"
+            "QListWidget::item { padding: 3px 4px; }"
+            "QListWidget::item:selected { background: #243047; color: #ffffff; }"
+        )
+        self.mask_list.currentItemChanged.connect(self._on_mask_current_changed)
+        self.mask_list.itemChanged.connect(self._on_mask_item_checked)
+        self.mask_list.itemDoubleClicked.connect(lambda _it: self._on_rename_mask_clicked())
+        ml.addWidget(self.mask_list)
+        root.addWidget(masks_box)
 
         # 1. Brush / Stamp size card
         size_box = self._make_card("fogSizeBox")
@@ -275,9 +357,32 @@ class FogPanelWidget(QWidget):
         act_lbl.setStyleSheet("color: #9ca3af; font-size: 10px; font-weight: 700;")
         act_layout.addWidget(act_lbl)
 
+        scope_row = QHBoxLayout()
+        scope_row.setSpacing(6)
+        sc_lbl = QLabel("Export masks:")
+        sc_lbl.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        self.export_scope_combo = QComboBox()
+        self.export_scope_combo.setStyleSheet(
+            "QComboBox { background: #17191d; color: #f3f4f6; border: 1px solid #343842; "
+            "border-radius: 4px; padding: 3px 6px; font-size: 11px; }"
+            "QComboBox QAbstractItemView { background: #1c1f26; color: #f3f4f6; "
+            "selection-background-color: #2563eb; }"
+        )
+        self.export_scope_combo.addItem("All active masks", "active")
+        self.export_scope_combo.addItem("Selected mask only", "selected")
+        self.export_scope_combo.addItem("Highlighted masks in list", "multi")
+        scope_row.addWidget(sc_lbl)
+        scope_row.addWidget(self.export_scope_combo, stretch=1)
+        act_layout.addLayout(scope_row)
+
         self.export_masked_btn = QPushButton("1. Export opaque-white masked PNG")
         self.edit_masked_krita_btn = QPushButton("Edit masked PNG in Krita")
         self.reimport_bg_btn = QPushButton("2. Reimport edited background…")
+        self.resize_reimport_bg_btn = QPushButton("Resize & Reimport background…")
+        self.resize_reimport_bg_btn.setToolTip(
+            "Open an externally edited background in Segment Resizer to resize it "
+            "to exact canvas dimensions before applying."
+        )
         self.export_final_btn = QPushButton("3. Export final reconstructed PNG")
         self.export_final_btn.setStyleSheet(
             "QPushButton { background: #1d4ed8; color: #ffffff; border-color: #3b82f6; }"
@@ -288,11 +393,13 @@ class FogPanelWidget(QWidget):
         self.export_masked_btn.clicked.connect(self.export_masked_requested.emit)
         self.edit_masked_krita_btn.clicked.connect(self.edit_masked_krita_requested.emit)
         self.reimport_bg_btn.clicked.connect(self.reimport_bg_requested.emit)
+        self.resize_reimport_bg_btn.clicked.connect(self.resize_reimport_bg_requested.emit)
         self.export_final_btn.clicked.connect(self.export_final_requested.emit)
 
         act_layout.addWidget(self.export_masked_btn)
         act_layout.addWidget(self.edit_masked_krita_btn)
         act_layout.addWidget(self.reimport_bg_btn)
+        act_layout.addWidget(self.resize_reimport_bg_btn)
         act_layout.addWidget(self.export_final_btn)
         root.addWidget(act_box)
 
@@ -377,9 +484,106 @@ class FogPanelWidget(QWidget):
                 "Editing preview: frosted veil + cyan outline (export writes solid opaque white)."
             )
 
+    def export_scope(self) -> str:
+        return str(self.export_scope_combo.currentData() or "active")
+
+    def highlighted_mask_ids(self) -> list[str]:
+        out: list[str] = []
+        for item in self.mask_list.selectedItems():
+            mid = item.data(Qt.ItemDataRole.UserRole)
+            if mid:
+                out.append(str(mid))
+        return out
+
+    def sync_mask_list(
+        self,
+        entries: list[FogMaskEntry],
+        selected_id: str | None,
+    ) -> None:
+        self._selected_mask_id = selected_id
+        self.mask_count_lbl.setText(str(len(entries)))
+        prev_highlighted = set(self.highlighted_mask_ids())
+        self._syncing = True
+        try:
+            self.mask_list.clear()
+            sel_row = -1
+            for idx, entry in enumerate(entries):
+                suffix = "" if entry.active else " · Inactive"
+                label = f"{entry.name} ({entry.area_px:,} px{suffix})"
+                item = QListWidgetItem(label)
+                item.setData(Qt.ItemDataRole.UserRole, entry.id)
+                item.setFlags(
+                    item.flags()
+                    | Qt.ItemFlag.ItemIsUserCheckable
+                    | Qt.ItemFlag.ItemIsSelectable
+                    | Qt.ItemFlag.ItemIsEnabled
+                )
+                item.setCheckState(
+                    Qt.CheckState.Checked if entry.active else Qt.CheckState.Unchecked
+                )
+                self.mask_list.addItem(item)
+                if entry.id == selected_id:
+                    sel_row = idx
+                if entry.id in prev_highlighted:
+                    item.setSelected(True)
+            if sel_row >= 0:
+                self.mask_list.setCurrentRow(sel_row)
+                if not prev_highlighted:
+                    cur_it = self.mask_list.item(sel_row)
+                    if cur_it is not None:
+                        cur_it.setSelected(True)
+        finally:
+            self._syncing = False
+        self._update_enabled()
+
+    def _on_mask_current_changed(
+        self,
+        current: QListWidgetItem | None,
+        _previous: QListWidgetItem | None,
+    ) -> None:
+        if self._syncing or current is None:
+            return
+        mid = current.data(Qt.ItemDataRole.UserRole)
+        if mid and str(mid) != self._selected_mask_id:
+            self._selected_mask_id = str(mid)
+            self.mask_selected.emit(str(mid))
+
+    def _on_mask_item_checked(self, item: QListWidgetItem) -> None:
+        if self._syncing:
+            return
+        mid = item.data(Qt.ItemDataRole.UserRole)
+        if mid:
+            is_active = item.checkState() == Qt.CheckState.Checked
+            self.mask_active_toggled.emit(str(mid), is_active)
+
+    def _on_rename_mask_clicked(self) -> None:
+        cur = self.mask_list.currentItem()
+        if cur is None:
+            return
+        mid = str(cur.data(Qt.ItemDataRole.UserRole) or "")
+        if not mid:
+            return
+        old_label = cur.text().split(" (", 1)[0]
+        new_name, ok = QInputDialog.getText(
+            self, "Rename Fog Mask", "Mask name:", text=old_label
+        )
+        if ok and new_name.strip():
+            self.rename_mask_requested.emit(mid, new_name.strip())
+
+    def _on_delete_mask_clicked(self) -> None:
+        cur = self.mask_list.currentItem()
+        if cur is None:
+            return
+        mid = str(cur.data(Qt.ItemDataRole.UserRole) or "")
+        if mid:
+            self.delete_mask_requested.emit(mid)
+
     def _update_enabled(self) -> None:
         o = self._document_open
+        has_mask = o and self.mask_list.count() > 0
         for w in (
+            self.add_mask_btn,
+            self.mask_list,
             self.brush_size_spin,
             self.brush_size_slider,
             self.morph_step_spin,
@@ -395,12 +599,16 @@ class FogPanelWidget(QWidget):
             self.view_reconstructed_btn,
             self.exact_mode_radio,
             self.blend_mode_radio,
+            self.export_scope_combo,
             self.export_masked_btn,
             self.edit_masked_krita_btn,
             self.reimport_bg_btn,
+            self.resize_reimport_bg_btn,
             self.export_final_btn,
         ):
             w.setEnabled(o)
+        self.rename_mask_btn.setEnabled(has_mask)
+        self.delete_mask_btn.setEnabled(has_mask)
         self.blend_radius_spin.setEnabled(o and self.blend_mode_radio.isChecked())
 
     def _on_size_spin_changed(self, value: int) -> None:

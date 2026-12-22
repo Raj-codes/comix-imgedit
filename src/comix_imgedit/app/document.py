@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 import re
 import shutil
 import tempfile
+import uuid
 import zlib
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,6 +19,7 @@ import numpy as np
 from comix_imgedit.contracts import (
     COVERAGE_RULE,
     PNG_TEXT_KEY,
+    BaseSpec,
     BatchImportReport,
     CanonicalRaster,
     CodecProtocol,
@@ -24,6 +28,8 @@ from comix_imgedit.contracts import (
     CoverageReport,
     EngineProtocol,
     ErrorCode,
+    FogExportSnapshot,
+    FogMaskEntry,
     FogMaskSpec,
     FogReimportStats,
     MaskSpec,
@@ -240,6 +246,7 @@ class ReplaceSegmentCommand:
 class FogMaskEditCommand:
     """Fast undoable fog mask delta storing only the cropped changed bounding box."""
 
+    mask_id: str
     rect: RectI
     prev_crop_z: bytes
     new_crop_z: bytes
@@ -250,7 +257,7 @@ class FogMaskEditCommand:
         return self.label
 
     def execute(self, doc: DocumentController) -> RectI | None:
-        mask = doc.ensure_fog_mask()
+        mask = doc.get_fog_mask_array(self.mask_id)
         r = self.rect
         raw = zlib.decompress(self.new_crop_z)
         crop = np.frombuffer(raw, dtype=np.uint8).reshape((r.h, r.w))
@@ -259,7 +266,7 @@ class FogMaskEditCommand:
         return r
 
     def undo(self, doc: DocumentController) -> RectI | None:
-        mask = doc.ensure_fog_mask()
+        mask = doc.get_fog_mask_array(self.mask_id)
         r = self.rect
         raw = zlib.decompress(self.prev_crop_z)
         crop = np.frombuffer(raw, dtype=np.uint8).reshape((r.h, r.w))
@@ -269,23 +276,198 @@ class FogMaskEditCommand:
 
 
 @dataclass(frozen=True)
+class FogMaskManageCommand:
+    """Undoable add / delete / rename / active-toggle operation for independent fog masks."""
+
+    action: str  # "add" | "delete" | "rename" | "toggle"
+    mask_id: str
+    entry_index: int = -1
+    entry_snapshot: dict[str, Any] | None = None
+    mask_shape: tuple[int, int] | None = None
+    mask_data_z: bytes | None = None
+    prev_selected_id: str | None = None
+    new_selected_id: str | None = None
+    prev_value: Any = None
+    new_value: Any = None
+
+    @property
+    def description(self) -> str:
+        return f"Fog mask {self.action} ({self.mask_id})"
+
+    def execute(self, doc: DocumentController) -> RectI | None:
+        assert doc.manifest is not None and doc.manifest.fog_mask is not None
+        spec = doc.manifest.fog_mask
+        if self.action == "add":
+            assert self.entry_snapshot is not None and self.mask_shape is not None
+            entry = FogMaskEntry.from_dict(self.entry_snapshot)
+            if self.mask_data_z is not None:
+                arr = np.frombuffer(zlib.decompress(self.mask_data_z), dtype=np.uint8).reshape(
+                    self.mask_shape
+                ).copy()
+            else:
+                arr = np.zeros(self.mask_shape, dtype=np.uint8)
+            spec.masks.append(entry)
+            doc.fog_masks[entry.id] = arr
+            doc.selected_fog_mask_id = self.new_selected_id or entry.id
+        elif self.action == "delete":
+            spec.masks = [m for m in spec.masks if m.id != self.mask_id]
+            doc.fog_masks.pop(self.mask_id, None)
+            doc.selected_fog_mask_id = self.new_selected_id
+        elif self.action == "rename":
+            entry = spec.get_mask_entry(self.mask_id)
+            if entry is not None:
+                entry.name = str(self.new_value)
+        elif self.action == "toggle":
+            entry = spec.get_mask_entry(self.mask_id)
+            if entry is not None:
+                entry.active = bool(self.new_value)
+        doc._sync_fog_manifest_mask()
+        doc.persist_manifest()
+        return doc.canvas_rect()
+
+    def undo(self, doc: DocumentController) -> RectI | None:
+        assert doc.manifest is not None and doc.manifest.fog_mask is not None
+        spec = doc.manifest.fog_mask
+        if self.action == "add":
+            spec.masks = [m for m in spec.masks if m.id != self.mask_id]
+            doc.fog_masks.pop(self.mask_id, None)
+            doc.selected_fog_mask_id = self.prev_selected_id
+        elif self.action == "delete":
+            assert self.entry_snapshot is not None and self.mask_shape is not None
+            entry = FogMaskEntry.from_dict(self.entry_snapshot)
+            idx = max(0, min(len(spec.masks), self.entry_index))
+            spec.masks.insert(idx, entry)
+            assert self.mask_data_z is not None
+            arr = np.frombuffer(zlib.decompress(self.mask_data_z), dtype=np.uint8).reshape(
+                self.mask_shape
+            ).copy()
+            doc.fog_masks[entry.id] = arr
+            doc.selected_fog_mask_id = self.prev_selected_id
+        elif self.action == "rename":
+            entry = spec.get_mask_entry(self.mask_id)
+            if entry is not None:
+                entry.name = str(self.prev_value)
+        elif self.action == "toggle":
+            entry = spec.get_mask_entry(self.mask_id)
+            if entry is not None:
+                entry.active = bool(self.prev_value)
+        doc._sync_fog_manifest_mask()
+        doc.persist_manifest()
+        return doc.canvas_rect()
+
+
+@dataclass(frozen=True)
 class FogBackgroundReplaceCommand:
-    """Undoable edited background replacement referencing content-addressed blob hashes."""
+    """Undoable edited background replacement + bound immutable export protection geometry."""
 
     prev_bg_ref: ContentRef | None
     new_bg_ref: ContentRef | None
+    prev_export_id: str | None = None
+    new_export_id: str | None = None
+    prev_prot_path: str | None = None
+    new_prot_path: str | None = None
 
     @property
     def description(self) -> str:
         return "Reimport fog background"
 
     def execute(self, doc: DocumentController) -> RectI | None:
-        doc._apply_fog_bg_ref(self.new_bg_ref)
+        doc._apply_fog_bg_state(self.new_bg_ref, self.new_export_id, self.new_prot_path)
         return doc.canvas_rect()
 
     def undo(self, doc: DocumentController) -> RectI | None:
-        doc._apply_fog_bg_ref(self.prev_bg_ref)
+        doc._apply_fog_bg_state(self.prev_bg_ref, self.prev_export_id, self.prev_prot_path)
         return doc.canvas_rect()
+
+
+@dataclass(frozen=True)
+class _DeletedSegmentItem:
+    index: int
+    record_dict: dict[str, Any]
+    patch_shape: tuple[int, int, int] | None
+    patch_z: bytes | None
+    mask_shape: tuple[int, int] | None
+    mask_z: bytes | None
+
+
+@dataclass(frozen=True)
+class DeleteSegmentsCommand:
+    """Undoable deletion of one or more segments, optionally keeping replacement edits."""
+
+    items: tuple[_DeletedSegmentItem, ...]
+    dirty_rect: RectI
+    keep_replacement_pixels: bool
+    prev_base_crop_z: bytes | None = None
+    new_base_crop_z: bytes | None = None
+
+    @property
+    def description(self) -> str:
+        n = len(self.items)
+        mode = "keep pixels" if self.keep_replacement_pixels else "discard edits"
+        return f"Delete {n} segment(s) ({mode})"
+
+    def execute(self, doc: DocumentController) -> RectI | None:
+        assert doc.manifest is not None
+        r = self.dirty_rect
+        if (
+            self.keep_replacement_pixels
+            and self.new_base_crop_z is not None
+            and doc.base_raster is not None
+        ):
+            crop = np.frombuffer(zlib.decompress(self.new_base_crop_z), dtype=np.uint8).reshape(
+                (r.h, r.w, 4)
+            )
+            updated_base = np.ascontiguousarray(doc.base_raster.data, dtype=np.uint8).copy()
+            updated_base[r.y : r.y2, r.x : r.x2] = crop
+            doc.base_raster = replace(doc.base_raster, data=updated_base)
+            doc._persist_base_raster_to_disk()
+
+        del_ids = {str(it.record_dict["id"]) for it in self.items}
+        doc.manifest.segments = [s for s in doc.manifest.segments if s.id not in del_ids]
+        for sid in del_ids:
+            doc.patches.pop(sid, None)
+            doc.masks.pop(sid, None)
+
+        doc.refresh_composite_region(r)
+        doc.persist_manifest()
+        return r
+
+    def undo(self, doc: DocumentController) -> RectI | None:
+        assert doc.manifest is not None
+        r = self.dirty_rect
+        if (
+            self.keep_replacement_pixels
+            and self.prev_base_crop_z is not None
+            and doc.base_raster is not None
+        ):
+            crop = np.frombuffer(zlib.decompress(self.prev_base_crop_z), dtype=np.uint8).reshape(
+                (r.h, r.w, 4)
+            )
+            restored_base = np.ascontiguousarray(doc.base_raster.data, dtype=np.uint8).copy()
+            restored_base[r.y : r.y2, r.x : r.x2] = crop
+            doc.base_raster = replace(doc.base_raster, data=restored_base)
+            doc._persist_base_raster_to_disk()
+
+        for it in sorted(self.items, key=lambda x: x.index):
+            seg = SegmentRecord.from_dict(copy.deepcopy(it.record_dict))
+            idx = max(0, min(len(doc.manifest.segments), it.index))
+            doc.manifest.segments.insert(idx, seg)
+            if it.patch_z is not None and it.patch_shape is not None:
+                doc.patches[seg.id] = (
+                    np.frombuffer(zlib.decompress(it.patch_z), dtype=np.uint8)
+                    .reshape(it.patch_shape)
+                    .copy()
+                )
+            if it.mask_z is not None and it.mask_shape is not None:
+                doc.masks[seg.id] = (
+                    np.frombuffer(zlib.decompress(it.mask_z), dtype=np.uint8)
+                    .reshape(it.mask_shape)
+                    .copy()
+                )
+
+        doc.refresh_composite_region(r)
+        doc.persist_manifest()
+        return r
 
 
 class UndoStack:
@@ -369,13 +551,35 @@ class DocumentController:
         self.reconstruction_mode: bool = False
         self.last_coverage_report: CoverageReport | None = None
         self.roi: RectI | None = None
-        self.fog_mask: np.ndarray | None = None
+        self.fog_masks: dict[str, np.ndarray] = {}
+        self.selected_fog_mask_id: str | None = None
+        self.fog_export_snapshots: dict[str, np.ndarray] = {}
+        self.fog_applied_protection_mask: np.ndarray | None = None
+        self.fog_applied_export_id: str | None = None
         self.fog_edited_bg: np.ndarray | None = None
         self.fog_visible: bool = True
         self.fog_view_mode: str = "fog_preview"
         self.fog_blend_enabled: bool = False
         self.fog_blend_radius_px: int = 0
         self.undo_stack = UndoStack()
+
+    @property
+    def fog_mask(self) -> np.ndarray | None:
+        """Combined active fog mask union (backward-compatible with single-mask callers)."""
+        if not self.fog_masks or self.manifest is None:
+            return None
+        return self.get_combined_fog_mask()
+
+    @fog_mask.setter
+    def fog_mask(self, value: np.ndarray | None) -> None:
+        if value is None:
+            self.fog_masks.clear()
+            self.selected_fog_mask_id = None
+            return
+        if self.selected_fog_mask_id is None and self.manifest is not None:
+            self.ensure_fog_mask()
+        if self.selected_fog_mask_id is not None:
+            self.fog_masks[self.selected_fog_mask_id] = np.ascontiguousarray(value, dtype=np.uint8)
 
     @property
     def is_open(self) -> bool:
@@ -437,7 +641,11 @@ class DocumentController:
         self.ownership_map = None
         self.reconstruction_mode = False
         self.last_coverage_report = None
-        self.fog_mask = None
+        self.fog_masks = {}
+        self.selected_fog_mask_id = None
+        self.fog_export_snapshots = {}
+        self.fog_applied_protection_mask = None
+        self.fog_applied_export_id = None
         self.fog_edited_bg = None
         self.fog_visible = True
         self.fog_view_mode = "fog_preview"
@@ -803,8 +1011,12 @@ class DocumentController:
                 if not m_path.is_file():
                     self.codec.save_mask_png(self.masks[seg.id], m_path)
 
-        # Persist active fog protection mask & edited background if present
-        if self.fog_mask is not None:
+        # Persist active fog protection masks & snapshots if present
+        if (
+            self.fog_masks
+            or self.fog_export_snapshots
+            or self.fog_applied_protection_mask is not None
+        ):
             self._persist_fog_mask_to_disk(self.project_dir)
 
         target = Path(project_dir) if project_dir is not None else self.project_dir
@@ -922,26 +1134,86 @@ class DocumentController:
         self.patches = {
             sid: np.ascontiguousarray(p, dtype=np.uint8) for sid, p in loaded_patches.items()
         }
-        self.fog_mask = None
+        self.fog_masks = {}
+        self.selected_fog_mask_id = None
+        self.fog_export_snapshots = {}
+        self.fog_applied_protection_mask = None
+        self.fog_applied_export_id = None
         self.fog_edited_bg = None
         self.fog_visible = True
         self.fog_view_mode = "fog_preview"
         self.fog_blend_enabled = False
         self.fog_blend_radius_px = 0
         if manifest.fog_mask is not None:
-            self.fog_visible = bool(manifest.fog_mask.enabled)
-            self.fog_view_mode = str(manifest.fog_mask.view_mode or "fog_preview")
-            self.fog_blend_enabled = bool(manifest.fog_mask.blend_enabled)
-            self.fog_blend_radius_px = int(manifest.fog_mask.blend_radius_px)
-            if manifest.fog_mask.mask_path:
-                mp = proj / manifest.fog_mask.mask_path
+            fspec = manifest.fog_mask
+            self.fog_visible = bool(fspec.enabled)
+            self.fog_view_mode = str(fspec.view_mode or "fog_preview")
+            self.fog_blend_enabled = bool(fspec.blend_enabled)
+            self.fog_blend_radius_px = int(fspec.blend_radius_px)
+            cw_m, ch_m = manifest.canvas.width, manifest.canvas.height
+
+            if fspec.masks:
+                for entry in fspec.masks:
+                    arr = np.zeros((ch_m, cw_m), dtype=np.uint8)
+                    if entry.mask_path:
+                        mp = proj / entry.mask_path
+                        if mp.is_file():
+                            arr = self.codec.load_mask_png(mp)
+                    self.fog_masks[entry.id] = np.ascontiguousarray(arr, dtype=np.uint8)
+                sel = fspec.selected_mask_id
+                if sel and sel in self.fog_masks:
+                    self.selected_fog_mask_id = sel
+                elif fspec.masks:
+                    self.selected_fog_mask_id = fspec.masks[0].id
+            elif fspec.mask_path:
+                # Backward-compatible migration of legacy single-mask .cxproj into Fog 1
+                mp = proj / fspec.mask_path
                 if mp.is_file():
-                    self.fog_mask = self.codec.load_mask_png(mp)
-            if manifest.fog_mask.edited_background is not None:
-                bgp = proj / manifest.fog_mask.edited_background.path
+                    arr = np.ascontiguousarray(self.codec.load_mask_png(mp), dtype=np.uint8)
+                    mid, mname = fspec.allocate_mask_id()
+                    fspec.masks.append(
+                        FogMaskEntry(
+                            id=mid,
+                            name=mname,
+                            active=True,
+                            mask_path=fspec.mask_path,
+                            mask_sha256=fspec.mask_sha256,
+                            area_px=int(np.count_nonzero(arr > 0)),
+                            operations=list(fspec.operations),
+                        )
+                    )
+                    fspec.selected_mask_id = mid
+                    self.fog_masks[mid] = arr
+                    self.selected_fog_mask_id = mid
+
+            for snap in fspec.export_snapshots:
+                if snap.mask_path:
+                    sp = proj / snap.mask_path
+                    if sp.is_file():
+                        self.fog_export_snapshots[snap.export_id] = np.ascontiguousarray(
+                            self.codec.load_mask_png(sp), dtype=np.uint8
+                        )
+
+            self.fog_applied_export_id = fspec.applied_export_id
+            if fspec.applied_protection_mask_path:
+                ap = proj / fspec.applied_protection_mask_path
+                if ap.is_file():
+                    self.fog_applied_protection_mask = np.ascontiguousarray(
+                        self.codec.load_mask_png(ap), dtype=np.uint8
+                    )
+            elif (
+                self.fog_applied_export_id
+                and self.fog_applied_export_id in self.fog_export_snapshots
+            ):
+                self.fog_applied_protection_mask = self.fog_export_snapshots[
+                    self.fog_applied_export_id
+                ].copy()
+
+            if fspec.edited_background is not None:
+                bgp = proj / fspec.edited_background.path
                 if bgp.is_file():
                     self.fog_edited_bg = np.ascontiguousarray(
-                        self.store.load_blob(proj, manifest.fog_mask.edited_background.path).data,
+                        self.store.load_blob(proj, fspec.edited_background.path).data,
                         dtype=np.uint8,
                     )
         self.undo_stack.clear()
@@ -1892,66 +2164,413 @@ class DocumentController:
             return None
         return RectI(0, 0, self.manifest.canvas.width, self.manifest.canvas.height)
 
-    def ensure_fog_mask(self) -> np.ndarray:
+    def _persist_base_raster_to_disk(self) -> None:
+        """Persist updated base_raster to base.png and refresh base sha256 in manifest."""
+        if (
+            self.project_dir is None
+            or self.manifest is None
+            or self.base_raster is None
+            or self.manifest.base is None
+        ):
+            return
+        rel = self.manifest.base.path or "base.png"
+        self.codec.save_png(
+            self.base_raster.data,
+            self.project_dir / rel,
+            icc_profile=self.base_raster.icc_profile,
+        )
+        self.manifest.base = BaseSpec(
+            path=rel,
+            raster_sha256=self.engine.raster_sha256(self.base_raster.data),
+            source_filename=self.manifest.base.source_filename,
+            orientation_applied=self.manifest.base.orientation_applied,
+        )
+
+    def delete_segments(
+        self,
+        seg_ids: Sequence[str],
+        *,
+        keep_replacement_pixels: bool = False,
+    ) -> list[str]:
+        """Undoably delete one or more segments without accidentally erasing underlying pixels."""
         self._require_open()
         assert self.manifest is not None
-        if self.fog_mask is None:
+        unique_ids: list[str] = []
+        seen: set[str] = set()
+        for raw_id in seg_ids:
+            seg = self.get_segment(raw_id)
+            if seg.id not in seen:
+                seen.add(seg.id)
+                unique_ids.append(seg.id)
+        if not unique_ids:
+            return []
+
+        items: list[_DeletedSegmentItem] = []
+        target_segs: list[SegmentRecord] = []
+        for idx, seg in enumerate(self.manifest.segments):
+            if seg.id not in seen:
+                continue
+            target_segs.append(seg)
+            patch = self.patches.get(seg.id)
+            mask = self.masks.get(seg.id)
+            items.append(
+                _DeletedSegmentItem(
+                    index=idx,
+                    record_dict=seg.to_dict(),
+                    patch_shape=(
+                        (int(patch.shape[0]), int(patch.shape[1]), int(patch.shape[2]))
+                        if patch is not None
+                        else None
+                    ),
+                    patch_z=(
+                        zlib.compress(np.ascontiguousarray(patch, dtype=np.uint8).tobytes(), 1)
+                        if patch is not None
+                        else None
+                    ),
+                    mask_shape=(
+                        (int(mask.shape[0]), int(mask.shape[1])) if mask is not None else None
+                    ),
+                    mask_z=(
+                        zlib.compress(np.ascontiguousarray(mask, dtype=np.uint8).tobytes(), 1)
+                        if mask is not None
+                        else None
+                    ),
+                )
+            )
+
+        cw, ch = self.manifest.canvas.width, self.manifest.canvas.height
+        x0 = max(0, min(s.export_rect.x for s in target_segs))
+        y0 = max(0, min(s.export_rect.y for s in target_segs))
+        x1 = min(cw, max(s.export_rect.x2 for s in target_segs))
+        y1 = min(ch, max(s.export_rect.y2 for s in target_segs))
+        dirty = RectI(x0, y0, max(1, x1 - x0), max(1, y1 - y0))
+
+        prev_base_z: bytes | None = None
+        new_base_z: bytes | None = None
+        replaced_targets = [
+            s for s in target_segs if s.content.current is not None and s.id in self.patches
+        ]
+        if keep_replacement_pixels and replaced_targets and self.base_raster is not None:
+            prev_crop = self.base_raster.data[dirty.y : dirty.y2, dirty.x : dirty.x2].copy()
+            baked_full = self.engine.composite_all(
+                self.base_raster.data,
+                replaced_targets,
+                self.patches,
+                self.masks,
+            )
+            new_crop = baked_full[dirty.y : dirty.y2, dirty.x : dirty.x2].copy()
+            prev_base_z = zlib.compress(
+                np.ascontiguousarray(prev_crop, dtype=np.uint8).tobytes(), 1
+            )
+            new_base_z = zlib.compress(
+                np.ascontiguousarray(new_crop, dtype=np.uint8).tobytes(), 1
+            )
+
+        cmd = DeleteSegmentsCommand(
+            items=tuple(items),
+            dirty_rect=dirty,
+            keep_replacement_pixels=bool(keep_replacement_pixels and prev_base_z is not None),
+            prev_base_crop_z=prev_base_z,
+            new_base_crop_z=new_base_z,
+        )
+        self.undo_stack.push_and_execute(cmd, self)
+        return unique_ids
+
+    # --- Foreground Protection / Multi-Fog Masking workflows ---
+
+    def _ensure_fog_spec(self) -> FogMaskSpec:
+        self._require_open()
+        assert self.manifest is not None
+        if self.manifest.fog_mask is None:
+            self.manifest.fog_mask = FogMaskSpec(
+                enabled=self.fog_visible,
+                mask_path="fog/protection.mask.png",
+                blend_enabled=self.fog_blend_enabled,
+                blend_radius_px=self.fog_blend_radius_px,
+                view_mode=self.fog_view_mode,
+            )
+        return self.manifest.fog_mask
+
+    def ensure_fog_mask(self) -> np.ndarray:
+        """Ensure at least one fog mask ('Fog 1') exists and return the selected mask array."""
+        spec = self._ensure_fog_spec()
+        assert self.manifest is not None
+        cw, ch = self.manifest.canvas.width, self.manifest.canvas.height
+        if not spec.masks:
             from comix_imgedit.core.fog_mask import empty_fog_mask
 
-            self.fog_mask = empty_fog_mask(
-                self.manifest.canvas.width, self.manifest.canvas.height
+            mid, mname = spec.allocate_mask_id()
+            entry = FogMaskEntry(
+                id=mid,
+                name=mname,
+                active=True,
+                mask_path=f"fog/{mid}.mask.png",
             )
-            if self.manifest.fog_mask is None:
-                self.manifest.fog_mask = FogMaskSpec(
-                    enabled=self.fog_visible,
-                    mask_path="fog/protection.mask.png",
-                    blend_enabled=self.fog_blend_enabled,
-                    blend_radius_px=self.fog_blend_radius_px,
-                    view_mode=self.fog_view_mode,
-                )
-        return self.fog_mask
+            spec.masks.append(entry)
+            spec.selected_mask_id = mid
+            self.fog_masks[mid] = empty_fog_mask(cw, ch)
+            self.selected_fog_mask_id = mid
+        elif (
+            self.selected_fog_mask_id is None
+            or self.selected_fog_mask_id not in self.fog_masks
+        ):
+            self.selected_fog_mask_id = spec.masks[0].id
+            spec.selected_mask_id = self.selected_fog_mask_id
+        return self.get_fog_mask_array(self.selected_fog_mask_id)
+
+    def get_fog_mask_entries(self) -> list[FogMaskEntry]:
+        if self.manifest is None or self.manifest.fog_mask is None:
+            return []
+        return list(self.manifest.fog_mask.masks)
+
+    def get_fog_mask_array(self, mask_id: str | None = None) -> np.ndarray:
+        """Return the mutable native-resolution (H, W) uint8 array for ``mask_id``."""
+        self._require_open()
+        assert self.manifest is not None
+        if not self.fog_masks:
+            self.ensure_fog_mask()
+        mid = mask_id or self.selected_fog_mask_id
+        if not mid or mid not in self.fog_masks:
+            raise ComixError(
+                ErrorCode.E_UNKNOWN_ID,
+                f"Fog mask '{mid}' does not exist in this project.",
+                {"fog_mask_id": mid},
+            )
+        return self.fog_masks[mid]
+
+    def get_combined_fog_mask(self, mask_ids: Sequence[str] | None = None) -> np.ndarray:
+        """Return consistent binary union of ``mask_ids`` (or all active masks if None)."""
+        from comix_imgedit.core.fog_mask import combine_fog_masks, empty_fog_mask
+
+        self._require_open()
+        assert self.manifest is not None
+        cw, ch = self.manifest.canvas.width, self.manifest.canvas.height
+        spec = self.manifest.fog_mask
+        if spec is None or not spec.masks:
+            return empty_fog_mask(cw, ch)
+        if mask_ids is not None:
+            chosen = [self.fog_masks[mid] for mid in mask_ids if mid in self.fog_masks]
+        else:
+            chosen = [
+                self.fog_masks[m.id]
+                for m in spec.masks
+                if m.active and m.id in self.fog_masks
+            ]
+        return combine_fog_masks(chosen, cw, ch)
+
+    def get_other_active_fog_masks_union(self, exclude_id: str | None = None) -> np.ndarray | None:
+        """Return union of all active masks EXCEPT ``exclude_id`` (for multi-mask overlay)."""
+        from comix_imgedit.core.fog_mask import combine_fog_masks
+
+        if self.manifest is None or self.manifest.fog_mask is None:
+            return None
+        ex = exclude_id or self.selected_fog_mask_id
+        others = [
+            self.fog_masks[m.id]
+            for m in self.manifest.fog_mask.masks
+            if m.active and m.id != ex and m.id in self.fog_masks
+        ]
+        if not others:
+            return None
+        return combine_fog_masks(others, self.manifest.canvas.width, self.manifest.canvas.height)
+
+    def add_fog_mask(self, name: str | None = None) -> FogMaskEntry:
+        """Create a new independent fog mask (auto-named Fog 1, Fog 2, ...) and select it."""
+        spec = self._ensure_fog_spec()
+        assert self.manifest is not None
+        cw, ch = self.manifest.canvas.width, self.manifest.canvas.height
+        mid, default_name = spec.allocate_mask_id()
+        label = name.strip() if (name and name.strip()) else default_name
+        entry = FogMaskEntry(
+            id=mid,
+            name=label,
+            active=True,
+            mask_path=f"fog/{mid}.mask.png",
+        )
+        cmd = FogMaskManageCommand(
+            action="add",
+            mask_id=mid,
+            entry_snapshot=entry.to_dict(),
+            mask_shape=(ch, cw),
+            prev_selected_id=self.selected_fog_mask_id,
+            new_selected_id=mid,
+        )
+        self.undo_stack.push_and_execute(cmd, self)
+        found = spec.get_mask_entry(mid)
+        assert found is not None
+        return found
+
+    def select_fog_mask(self, mask_id: str) -> FogMaskEntry:
+        spec = self._ensure_fog_spec()
+        entry = spec.get_mask_entry(mask_id)
+        if entry is None:
+            raise ComixError(ErrorCode.E_UNKNOWN_ID, f"Fog mask '{mask_id}' not found.")
+        self.selected_fog_mask_id = entry.id
+        spec.selected_mask_id = entry.id
+        return entry
+
+    def rename_fog_mask(self, mask_id: str, new_name: str) -> FogMaskEntry:
+        spec = self._ensure_fog_spec()
+        entry = spec.get_mask_entry(mask_id)
+        if entry is None:
+            raise ComixError(ErrorCode.E_UNKNOWN_ID, f"Fog mask '{mask_id}' not found.")
+        clean = new_name.strip()
+        if not clean or clean == entry.name:
+            return entry
+        cmd = FogMaskManageCommand(
+            action="rename",
+            mask_id=entry.id,
+            prev_value=entry.name,
+            new_value=clean,
+        )
+        self.undo_stack.push_and_execute(cmd, self)
+        found = spec.get_mask_entry(entry.id)
+        assert found is not None
+        return found
+
+    def set_fog_mask_active(self, mask_id: str, active: bool) -> FogMaskEntry:
+        spec = self._ensure_fog_spec()
+        entry = spec.get_mask_entry(mask_id)
+        if entry is None:
+            raise ComixError(ErrorCode.E_UNKNOWN_ID, f"Fog mask '{mask_id}' not found.")
+        if bool(active) == bool(entry.active):
+            return entry
+        cmd = FogMaskManageCommand(
+            action="toggle",
+            mask_id=entry.id,
+            prev_value=entry.active,
+            new_value=bool(active),
+        )
+        self.undo_stack.push_and_execute(cmd, self)
+        found = spec.get_mask_entry(entry.id)
+        assert found is not None
+        return found
+
+    def delete_fog_mask(self, mask_id: str) -> str:
+        spec = self._ensure_fog_spec()
+        idx = -1
+        target: FogMaskEntry | None = None
+        for i, m in enumerate(spec.masks):
+            if m.id == mask_id:
+                idx = i
+                target = m
+                break
+        if target is None:
+            raise ComixError(ErrorCode.E_UNKNOWN_ID, f"Fog mask '{mask_id}' not found.")
+        arr = self.fog_masks.get(target.id)
+        assert arr is not None
+        remaining = [m.id for m in spec.masks if m.id != target.id]
+        next_sel = (
+            self.selected_fog_mask_id
+            if (self.selected_fog_mask_id and self.selected_fog_mask_id != target.id)
+            else (remaining[max(0, min(idx, len(remaining) - 1))] if remaining else None)
+        )
+        cmd = FogMaskManageCommand(
+            action="delete",
+            mask_id=target.id,
+            entry_index=idx,
+            entry_snapshot=target.to_dict(),
+            mask_shape=(int(arr.shape[0]), int(arr.shape[1])),
+            mask_data_z=zlib.compress(np.ascontiguousarray(arr, dtype=np.uint8).tobytes(), 1),
+            prev_selected_id=self.selected_fog_mask_id,
+            new_selected_id=next_sel,
+        )
+        self.undo_stack.push_and_execute(cmd, self)
+        return target.id
 
     def _persist_fog_mask_to_disk(self, project_dir: Path) -> None:
         assert self.manifest is not None
-        if self.fog_mask is None:
+        if not self.fog_masks and not self.fog_export_snapshots:
             return
-        if self.manifest.fog_mask is None:
-            self.manifest.fog_mask = FogMaskSpec()
-        rel = self.manifest.fog_mask.mask_path or "fog/protection.mask.png"
-        target = project_dir / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        self.codec.save_mask_png(self.fog_mask, target)
-        self.manifest.fog_mask.mask_path = rel
-        self.manifest.fog_mask.mask_sha256 = self.engine.mask_sha256(self.fog_mask)
-        self.manifest.fog_mask.area_px = int(np.count_nonzero(self.fog_mask > 0))
-        self.manifest.fog_mask.enabled = bool(self.fog_visible)
-        self.manifest.fog_mask.blend_enabled = bool(self.fog_blend_enabled)
-        self.manifest.fog_mask.blend_radius_px = int(self.fog_blend_radius_px)
-        self.manifest.fog_mask.view_mode = str(self.fog_view_mode)
+        spec = self._ensure_fog_spec()
+        (project_dir / "fog").mkdir(parents=True, exist_ok=True)
+        for entry in spec.masks:
+            arr = self.fog_masks.get(entry.id)
+            if arr is None:
+                continue
+            rel = entry.mask_path or f"fog/{entry.id}.mask.png"
+            target = project_dir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self.codec.save_mask_png(arr, target)
+            entry.mask_path = rel
+            entry.mask_sha256 = self.engine.mask_sha256(arr)
+            entry.area_px = int(np.count_nonzero(arr > 0))
+
+        combined = self.get_combined_fog_mask()
+        comb_rel = spec.mask_path or "fog/protection.mask.png"
+        self.codec.save_mask_png(combined, project_dir / comb_rel)
+        spec.mask_path = comb_rel
+        spec.mask_sha256 = self.engine.mask_sha256(combined)
+        spec.area_px = int(np.count_nonzero(combined > 0))
+        spec.selected_mask_id = self.selected_fog_mask_id
+        spec.enabled = bool(self.fog_visible)
+        spec.blend_enabled = bool(self.fog_blend_enabled)
+        spec.blend_radius_px = int(self.fog_blend_radius_px)
+        spec.view_mode = str(self.fog_view_mode)
+
+        for snap in spec.export_snapshots:
+            arr = self.fog_export_snapshots.get(snap.export_id)
+            if arr is None:
+                continue
+            s_rel = snap.mask_path or f"fog/exports/{snap.export_id}.mask.png"
+            s_target = project_dir / s_rel
+            s_target.parent.mkdir(parents=True, exist_ok=True)
+            if not s_target.is_file():
+                self.codec.save_mask_png(arr, s_target)
+            snap.mask_path = s_rel
+            snap.mask_sha256 = self.engine.mask_sha256(arr)
+            snap.area_px = int(np.count_nonzero(arr > 0))
+
+        if self.fog_applied_protection_mask is not None and spec.applied_protection_mask_path:
+            ap = project_dir / spec.applied_protection_mask_path
+            ap.parent.mkdir(parents=True, exist_ok=True)
+            self.codec.save_mask_png(self.fog_applied_protection_mask, ap)
 
     def _sync_fog_manifest_mask(self) -> None:
         """Update in-memory fog manifest stats without blocking interactive painting on PNG I/O."""
-        if self.manifest is None or self.fog_mask is None:
+        if self.manifest is None or self.manifest.fog_mask is None:
             return
-        if self.manifest.fog_mask is None:
-            self.manifest.fog_mask = FogMaskSpec()
-        self.manifest.fog_mask.area_px = int(np.count_nonzero(self.fog_mask > 0))
-        self.manifest.fog_mask.enabled = bool(self.fog_visible)
-        self.manifest.fog_mask.blend_enabled = bool(self.fog_blend_enabled)
-        self.manifest.fog_mask.blend_radius_px = int(self.fog_blend_radius_px)
-        self.manifest.fog_mask.view_mode = str(self.fog_view_mode)
+        spec = self.manifest.fog_mask
+        for entry in spec.masks:
+            arr = self.fog_masks.get(entry.id)
+            if arr is not None:
+                entry.area_px = int(np.count_nonzero(arr > 0))
+        combined = self.get_combined_fog_mask()
+        spec.area_px = int(np.count_nonzero(combined > 0))
+        spec.selected_mask_id = self.selected_fog_mask_id
+        spec.enabled = bool(self.fog_visible)
+        spec.blend_enabled = bool(self.fog_blend_enabled)
+        spec.blend_radius_px = int(self.fog_blend_radius_px)
+        spec.view_mode = str(self.fog_view_mode)
 
-    def _apply_fog_bg_ref(self, ref: ContentRef | None) -> None:
+    def _apply_fog_bg_state(
+        self,
+        ref: ContentRef | None,
+        export_id: str | None,
+        prot_mask_path: str | None,
+    ) -> None:
         assert self.manifest is not None and self.project_dir is not None
-        if self.manifest.fog_mask is None:
-            self.manifest.fog_mask = FogMaskSpec()
-        self.manifest.fog_mask.edited_background = ref
+        spec = self._ensure_fog_spec()
+        spec.edited_background = ref
+        spec.applied_export_id = export_id
+        spec.applied_protection_mask_path = prot_mask_path
+        self.fog_applied_export_id = export_id
+
         if ref is None:
             self.fog_edited_bg = None
+            self.fog_applied_protection_mask = None
         else:
             self.fog_edited_bg = np.ascontiguousarray(
                 self.store.load_blob(self.project_dir, ref.path).data, dtype=np.uint8
             )
+            if export_id and export_id in self.fog_export_snapshots:
+                self.fog_applied_protection_mask = self.fog_export_snapshots[export_id].copy()
+            elif prot_mask_path and (self.project_dir / prot_mask_path).is_file():
+                self.fog_applied_protection_mask = np.ascontiguousarray(
+                    self.codec.load_mask_png(self.project_dir / prot_mask_path), dtype=np.uint8
+                )
+            else:
+                self.fog_applied_protection_mask = self.get_combined_fog_mask()
         self.persist_manifest()
 
     def _commit_fog_mask_change(
@@ -1962,8 +2581,12 @@ class DocumentController:
         operation: dict[str, object] | None = None,
         prev_override: np.ndarray | None = None,
         dirty_hint: RectI | None = None,
+        mask_id: str | None = None,
     ) -> np.ndarray:
-        prev = prev_override if prev_override is not None else self.ensure_fog_mask()
+        self.ensure_fog_mask()
+        target_id = mask_id or self.selected_fog_mask_id
+        assert target_id is not None
+        prev = prev_override if prev_override is not None else self.get_fog_mask_array(target_id)
         if dirty_hint is not None:
             h, w = prev.shape
             x0 = max(0, dirty_hint.x)
@@ -1971,16 +2594,16 @@ class DocumentController:
             x1 = min(w, dirty_hint.x2)
             y1 = min(h, dirty_hint.y2)
             if x1 <= x0 or y1 <= y0:
-                return self.ensure_fog_mask()
+                return self.get_fog_mask_array(target_id)
             prev_sub = prev[y0:y1, x0:x1]
             new_sub = new_mask[y0:y1, x0:x1]
             if np.array_equal(prev_sub, new_sub):
-                return self.ensure_fog_mask()
+                return self.get_fog_mask_array(target_id)
             diff_rect = RectI(x0, y0, x1 - x0, y1 - y0)
         else:
             diff = prev != new_mask
             if not np.any(diff):
-                return self.ensure_fog_mask()
+                return self.get_fog_mask_array(target_id)
             ys, xs = np.nonzero(diff)
             y0, y1 = int(ys.min()), int(ys.max()) + 1
             x0, x1 = int(xs.min()), int(xs.max()) + 1
@@ -1989,6 +2612,7 @@ class DocumentController:
             new_sub = new_mask[y0:y1, x0:x1]
 
         cmd = FogMaskEditCommand(
+            mask_id=target_id,
             rect=diff_rect,
             prev_crop_z=zlib.compress(np.ascontiguousarray(prev_sub, dtype=np.uint8).tobytes(), 1),
             new_crop_z=zlib.compress(np.ascontiguousarray(new_sub, dtype=np.uint8).tobytes(), 1),
@@ -2000,9 +2624,11 @@ class DocumentController:
             and self.manifest is not None
             and self.manifest.fog_mask is not None
         ):
+            entry = self.manifest.fog_mask.get_mask_entry(target_id)
+            if entry is not None:
+                entry.operations.append(operation)
             self.manifest.fog_mask.operations.append(operation)
-        assert self.fog_mask is not None
-        return self.fog_mask
+        return self.get_fog_mask_array(target_id)
 
     def commit_fog_mask_direct(
         self,
@@ -2012,6 +2638,7 @@ class DocumentController:
         label: str,
         operation: dict[str, object] | None = None,
         dirty_hint: RectI | None = None,
+        mask_id: str | None = None,
     ) -> np.ndarray:
         """Commit an already-painted real-time fog mask stroke with sub-ms cropped undo delta."""
         return self._commit_fog_mask_change(
@@ -2020,9 +2647,8 @@ class DocumentController:
             operation=operation,
             prev_override=prev_mask,
             dirty_hint=dirty_hint,
+            mask_id=mask_id,
         )
-        assert self.fog_mask is not None
-        return self.fog_mask
 
     def apply_fog_brush(
         self,
@@ -2030,10 +2656,11 @@ class DocumentController:
         radius_px: float,
         *,
         erase: bool = False,
+        mask_id: str | None = None,
     ) -> np.ndarray:
         from comix_imgedit.core.fog_mask import paint_brush_stroke
 
-        cur = self.ensure_fog_mask()
+        cur = self.get_fog_mask_array(mask_id) if mask_id else self.ensure_fog_mask()
         nxt = paint_brush_stroke(cur, points, radius_px, erase=erase)
         return self._commit_fog_mask_change(
             nxt,
@@ -2043,6 +2670,7 @@ class DocumentController:
                 "radius_px": float(radius_px),
                 "point_count": len(points),
             },
+            mask_id=mask_id,
         )
 
     def apply_fog_shape(
@@ -2051,6 +2679,7 @@ class DocumentController:
         geometry: dict[str, object],
         *,
         erase: bool = False,
+        mask_id: str | None = None,
     ) -> np.ndarray:
         from comix_imgedit.core.fog_mask import (
             apply_circle_mask,
@@ -2060,7 +2689,7 @@ class DocumentController:
             apply_rect_mask,
         )
 
-        cur = self.ensure_fog_mask()
+        cur = self.get_fog_mask_array(mask_id) if mask_id else self.ensure_fog_mask()
         if kind == "rect":
             rect = RectI.from_dict(geometry)  # type: ignore[arg-type]
             nxt = apply_rect_mask(cur, rect, erase=erase)
@@ -2104,18 +2733,20 @@ class DocumentController:
             nxt,
             label=f"{'Erase' if erase else 'Add'} fog {kind}",
             operation={"op": kind, "erase": bool(erase), "geometry": dict(geometry)},
+            mask_id=mask_id,
         )
 
-    def morph_fog_mask(self, delta_px: int) -> np.ndarray:
+    def morph_fog_mask(self, delta_px: int, *, mask_id: str | None = None) -> np.ndarray:
         from comix_imgedit.core.fog_mask import morph_mask
 
-        cur = self.ensure_fog_mask()
+        cur = self.get_fog_mask_array(mask_id) if mask_id else self.ensure_fog_mask()
         nxt = morph_mask(cur, int(delta_px))
         action = "Expand" if delta_px > 0 else "Contract"
         return self._commit_fog_mask_change(
             nxt,
             label=f"{action} fog mask ({delta_px:+d} px)",
             operation={"op": "morph", "delta_px": int(delta_px)},
+            mask_id=mask_id,
         )
 
     def auto_segment_fog_subject(
@@ -2123,6 +2754,7 @@ class DocumentController:
         *,
         sensitivity: float = 0.5,
         seed_rect: RectI | None = None,
+        mask_id: str | None = None,
     ) -> np.ndarray:
         from comix_imgedit.core.fog_mask import auto_segment_subject
 
@@ -2140,26 +2772,26 @@ class DocumentController:
             nxt,
             label="Auto-segment fog subject",
             operation={"op": "auto_segment", "sensitivity": float(sensitivity)},
+            mask_id=mask_id,
         )
 
-    def clear_fog_mask(self) -> np.ndarray:
+    def clear_fog_mask(self, *, mask_id: str | None = None) -> np.ndarray:
         from comix_imgedit.core.fog_mask import empty_fog_mask
 
-        cur = self.ensure_fog_mask()
+        cur = self.get_fog_mask_array(mask_id) if mask_id else self.ensure_fog_mask()
         nxt = empty_fog_mask(cur.shape[1], cur.shape[0])
         return self._commit_fog_mask_change(
             nxt,
             label="Clear fog mask",
             operation={"op": "clear"},
+            mask_id=mask_id,
         )
 
     def set_fog_visible(self, visible: bool) -> None:
         self.fog_visible = bool(visible)
         if self.manifest is not None:
-            if self.manifest.fog_mask is None:
-                self.ensure_fog_mask()
-            assert self.manifest.fog_mask is not None
-            self.manifest.fog_mask.enabled = self.fog_visible
+            spec = self._ensure_fog_spec()
+            spec.enabled = self.fog_visible
             self.persist_manifest()
 
     def set_fog_view_mode(self, view_mode: str) -> None:
@@ -2169,32 +2801,35 @@ class DocumentController:
             )
         self.fog_view_mode = view_mode
         if self.manifest is not None:
-            if self.manifest.fog_mask is None:
-                self.ensure_fog_mask()
-            assert self.manifest.fog_mask is not None
-            self.manifest.fog_mask.view_mode = view_mode
+            spec = self._ensure_fog_spec()
+            spec.view_mode = view_mode
             self.persist_manifest()
 
     def set_fog_blending(self, enabled: bool, radius_px: int) -> None:
         self.fog_blend_enabled = bool(enabled)
         self.fog_blend_radius_px = max(0, int(radius_px))
         if self.manifest is not None:
-            if self.manifest.fog_mask is None:
-                self.ensure_fog_mask()
-            assert self.manifest.fog_mask is not None
-            self.manifest.fog_mask.blend_enabled = self.fog_blend_enabled
-            self.manifest.fog_mask.blend_radius_px = self.fog_blend_radius_px
+            spec = self._ensure_fog_spec()
+            spec.blend_enabled = self.fog_blend_enabled
+            spec.blend_radius_px = self.fog_blend_radius_px
             self.persist_manifest()
 
+    def get_effective_fog_protection_mask(self) -> np.ndarray:
+        """Protection geometry governing reconstruction (prefers bound export snapshot)."""
+        self._require_open()
+        if self.fog_edited_bg is not None and self.fog_applied_protection_mask is not None:
+            return self.fog_applied_protection_mask
+        return self.get_combined_fog_mask()
+
     def get_fog_reconstructed_raster(self) -> np.ndarray:
-        """Return lossless reconstructed raster (original inside mask + edited_bg outside)."""
+        """Return lossless reconstructed raster (original inside protection + edited_bg outside)."""
         from comix_imgedit.core.fog_mask import reconstruct_with_fog_protection
 
         self._require_open()
         assert self.base_raster is not None
-        mask = self.ensure_fog_mask()
         if self.fog_edited_bg is None:
             return np.ascontiguousarray(self.base_raster.data.copy())
+        mask = self.get_effective_fog_protection_mask()
         return reconstruct_with_fog_protection(
             self.base_raster.data,
             self.fog_edited_bg,
@@ -2219,63 +2854,147 @@ class DocumentController:
 
         self._require_open()
         assert self.base_raster is not None
-        mask = self.ensure_fog_mask()
+        if not self.fog_masks:
+            self.ensure_fog_mask()
+        display_mask = self.get_combined_fog_mask()
+        if self.fog_view_mode == "reconstructed" or not self.fog_visible:
+            return self.get_fog_reconstructed_raster()
         return render_fog_preview(
             self.base_raster.data,
             self.fog_edited_bg,
-            mask,
+            display_mask,
             view_mode=self.fog_view_mode,
             fog_visible=self.fog_visible,
             blend_enabled=self.fog_blend_enabled,
             blend_radius_px=self.fog_blend_radius_px,
         )
 
-    def export_fog_masked_image(self, out_path: Path | str) -> Path:
-        """Export opaque-white fog-masked background PNG at native canvas dimensions."""
+    def export_fog_masked_image(
+        self,
+        out_path: Path | str,
+        *,
+        scope: str = "active",
+        mask_ids: Sequence[str] | None = None,
+    ) -> Path:
+        """Export opaque-white fog-masked PNG and record its immutable protection snapshot."""
         from comix_imgedit.core.fog_mask import render_fog_export
 
         self._require_open()
         assert self.manifest is not None and self.base_raster is not None
-        mask = self.ensure_fog_mask()
+        assert self.project_dir is not None
+        self.ensure_fog_mask()
+        spec = self._ensure_fog_spec()
+
+        if mask_ids is not None:
+            chosen_ids = [mid for mid in mask_ids if mid in self.fog_masks]
+        elif scope == "selected":
+            chosen_ids = (
+                [self.selected_fog_mask_id]
+                if (self.selected_fog_mask_id and self.selected_fog_mask_id in self.fog_masks)
+                else []
+            )
+        else:
+            chosen_ids = [m.id for m in spec.masks if m.active and m.id in self.fog_masks]
+
+        union_mask = self.get_combined_fog_mask(chosen_ids)
         bg_src = self.fog_edited_bg if self.fog_edited_bg is not None else self.base_raster.data
-        exported = render_fog_export(bg_src, mask)
+        exported = render_fog_export(bg_src, union_mask)
+
+        export_id = f"fx_{uuid.uuid4().hex[:12]}"
+        snap_rel = f"fog/exports/{export_id}.mask.png"
+        snap_path = self.project_dir / snap_rel
+        snap_path.parent.mkdir(parents=True, exist_ok=True)
+        self.codec.save_mask_png(union_mask, snap_path)
+        self.fog_export_snapshots[export_id] = union_mask.copy()
+
         target = Path(out_path)
+        snap = FogExportSnapshot(
+            export_id=export_id,
+            mask_ids=chosen_ids,
+            mask_path=snap_rel,
+            mask_sha256=self.engine.mask_sha256(union_mask),
+            area_px=int(np.count_nonzero(union_mask > 0)),
+            exported_to=target.name,
+            exported_at=datetime.now(UTC).isoformat(),
+        )
+        spec.export_snapshots.append(snap)
+        spec.last_export_id = export_id
+        self.persist_manifest()
+
         self.codec.save_png(
             exported,
             target,
             icc_profile=self._current_icc_profile(),
-            text_metadata={"comix:fog_export": self.manifest.project_id},
+            text_metadata={"comix:fog_export": f"{self.manifest.project_id}/{export_id}"},
         )
         return target
 
-    def prepare_fog_background_reimport(
+    def resolve_fog_reimport_protection(
         self,
-        png_path: Path | str,
+        candidate: CanonicalRaster | None = None,
         *,
-        confirm_16bit_downconvert: bool = False,
-    ) -> tuple[CanonicalRaster, FogReimportStats]:
-        """Validate dimensions, orientation, ICC, and compute diff for edited background PNG."""
+        export_id: str | None = None,
+    ) -> tuple[np.ndarray, str | None, str | None]:
+        """Resolve exact protection mask for a reimported background."""
+        self._require_open()
+        assert self.manifest is not None
+        spec = self.manifest.fog_mask
+
+        resolved_id: str | None = None
+        if export_id and export_id in self.fog_export_snapshots:
+            resolved_id = export_id
+        elif candidate is not None and candidate.text_metadata:
+            tag = candidate.text_metadata.get("comix:fog_export", "")
+            if "/" in tag:
+                proj_part, exp_part = tag.split("/", 1)
+                if proj_part == self.manifest.project_id and exp_part in self.fog_export_snapshots:
+                    resolved_id = exp_part
+
+        if (
+            resolved_id is None
+            and spec is not None
+            and spec.last_export_id
+            and spec.last_export_id in self.fog_export_snapshots
+        ):
+            resolved_id = spec.last_export_id
+
+        if resolved_id is not None and spec is not None:
+            snap = spec.get_export_snapshot(resolved_id)
+            return (
+                self.fog_export_snapshots[resolved_id],
+                resolved_id,
+                snap.mask_path if snap else f"fog/exports/{resolved_id}.mask.png",
+            )
+
+        return self.get_combined_fog_mask(), None, None
+
+    def prepare_fog_background_raster_reimport(
+        self,
+        candidate: CanonicalRaster,
+        source_name: str,
+        *,
+        export_id: str | None = None,
+    ) -> tuple[CanonicalRaster, FogReimportStats, np.ndarray, str | None]:
+        """Validate an already-decoded (or resized) background raster against export protection."""
         from comix_imgedit.core.fog_mask import compute_fog_reimport_stats
 
         self._require_open()
         assert self.manifest is not None and self.base_raster is not None
-        mask = self.ensure_fog_mask()
-        src = Path(png_path)
-        candidate = self.codec.decode_image(
-            src, confirm_16bit_downconvert=confirm_16bit_downconvert
-        )
         if candidate.orientation_applied != 1:
             raise ComixError(
                 ErrorCode.E_SIZE_MISMATCH,
-                f"{src.name} carries non-canonical EXIF orientation "
+                f"{source_name} carries non-canonical EXIF orientation "
                 f"{candidate.orientation_applied}; save upright canonical PNG instead.",
                 {"orientation_applied": candidate.orientation_applied},
             )
+        prot_mask, resolved_exp_id, _prot_path = self.resolve_fog_reimport_protection(
+            candidate, export_id=export_id
+        )
         current_bg = (
             self.fog_edited_bg if self.fog_edited_bg is not None else self.base_raster.data
         )
         raw_stats = compute_fog_reimport_stats(
-            self.base_raster.data, current_bg, candidate.data, mask
+            self.base_raster.data, current_bg, candidate.data, prot_mask
         )
         base_icc = self._current_icc_profile()
         profile_match = base_icc == candidate.icc_profile
@@ -2296,18 +3015,38 @@ class DocumentController:
             warnings=tuple(warnings_list),
             diff_heatmap=raw_stats.diff_heatmap,
         )
-        return candidate, stats
+        return candidate, stats, prot_mask, resolved_exp_id
+
+    def prepare_fog_background_reimport(
+        self,
+        png_path: Path | str,
+        *,
+        confirm_16bit_downconvert: bool = False,
+        export_id: str | None = None,
+    ) -> tuple[CanonicalRaster, FogReimportStats]:
+        """Validate dimensions, orientation, ICC, and compute diff for edited background PNG."""
+        self._require_open()
+        src = Path(png_path)
+        candidate = self.codec.decode_image(
+            src, confirm_16bit_downconvert=confirm_16bit_downconvert
+        )
+        cand, stats, _mask, _exp_id = self.prepare_fog_background_raster_reimport(
+            candidate, src.name, export_id=export_id
+        )
+        return cand, stats
 
     def apply_fog_background_reimport(
         self,
         candidate: CanonicalRaster,
         source_name: str,
+        *,
+        export_id: str | None = None,
     ) -> np.ndarray:
-        """Store edited background blob and push undoable FogBackgroundReplaceCommand."""
+        """Store edited background blob + immutable export protection mask (undoable)."""
         self._require_open()
         assert self.manifest is not None and self.project_dir is not None
         self.ensure_fog_mask()
-        assert self.manifest.fog_mask is not None
+        spec = self._ensure_fog_spec()
 
         if (candidate.width, candidate.height) != (
             self.manifest.canvas.width,
@@ -2317,6 +3056,29 @@ class DocumentController:
                 ErrorCode.E_SIZE_MISMATCH,
                 f"{source_name} is {candidate.width}x{candidate.height} px; expected "
                 f"{self.manifest.canvas.width}x{self.manifest.canvas.height} px.",
+            )
+
+        prot_mask, resolved_exp_id, prot_path = self.resolve_fog_reimport_protection(
+            candidate, export_id=export_id
+        )
+        if prot_path is None:
+            snap_id = f"fx_reimp_{uuid.uuid4().hex[:10]}"
+            prot_path = f"fog/exports/{snap_id}.mask.png"
+            sp = self.project_dir / prot_path
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            self.codec.save_mask_png(prot_mask, sp)
+            self.fog_export_snapshots[snap_id] = prot_mask.copy()
+            resolved_exp_id = snap_id
+            spec.export_snapshots.append(
+                FogExportSnapshot(
+                    export_id=snap_id,
+                    mask_ids=[m.id for m in spec.masks if m.active],
+                    mask_path=prot_path,
+                    mask_sha256=self.engine.mask_sha256(prot_mask),
+                    area_px=int(np.count_nonzero(prot_mask > 0)),
+                    exported_to=source_name,
+                    exported_at=datetime.now(UTC).isoformat(),
+                )
             )
 
         sha = self.engine.raster_sha256(candidate.data)
@@ -2333,8 +3095,12 @@ class DocumentController:
             imported_at=datetime.now(UTC).isoformat(),
         )
         cmd = FogBackgroundReplaceCommand(
-            prev_bg_ref=self.manifest.fog_mask.edited_background,
+            prev_bg_ref=spec.edited_background,
             new_bg_ref=new_ref,
+            prev_export_id=spec.applied_export_id,
+            new_export_id=resolved_exp_id,
+            prev_prot_path=spec.applied_protection_mask_path,
+            new_prot_path=prot_path,
         )
         self.undo_stack.push_and_execute(cmd, self)
         return self.get_fog_reconstructed_raster()

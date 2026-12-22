@@ -52,6 +52,28 @@ def empty_fog_mask(width: int, height: int) -> np.ndarray:
     return np.zeros((int(height), int(width)), dtype=np.uint8)
 
 
+def combine_fog_masks(
+    masks: Sequence[np.ndarray],
+    width: int,
+    height: int,
+) -> np.ndarray:
+    """Return consistent binary union (logical OR) of multiple native-resolution fog masks.
+
+    Overlapping masks are combined idempotently so every protected pixel in any mask
+    stays protected without seams or double-blending.
+    """
+    out = empty_fog_mask(width, height)
+    for m in masks:
+        validate_mask8_array(m, "fog_mask")
+        if m.shape != (height, width):
+            raise ComixError(
+                ErrorCode.E_SIZE_MISMATCH,
+                f"Fog mask shape {m.shape[1]}x{m.shape[0]} does not match canvas {width}x{height}.",
+            )
+        out[m > 0] = np.uint8(255)
+    return out
+
+
 def _normalize_binary_mask(mask: np.ndarray) -> np.ndarray:
     validate_mask8_array(mask, "fog_mask")
     out = np.empty_like(mask, dtype=np.uint8)
@@ -717,6 +739,8 @@ def render_fog_preview(
 
 _OVERLAY_VEIL_RGBA = np.array([246, 250, 255, 200], dtype=np.uint8)
 _OVERLAY_BORDER_RGBA = np.array([56, 189, 248, 255], dtype=np.uint8)
+_OVERLAY_SECONDARY_VEIL_RGBA = np.array([238, 242, 255, 168], dtype=np.uint8)
+_OVERLAY_SECONDARY_BORDER_RGBA = np.array([167, 139, 250, 240], dtype=np.uint8)
 
 
 def render_fog_overlay_rgba(
@@ -726,13 +750,16 @@ def render_fog_overlay_rgba(
     fog_visible: bool = True,
     out: np.ndarray | None = None,
     roi: RectI | None = None,
+    secondary_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """Fast ROI-aware RGBA8 fog overlay buffer for real-time viewport compositing.
 
-    Writes transparent ``(0,0,0,0)`` outside the mask and frosted veil + cyan border
+    Writes transparent ``(0,0,0,0)`` outside masks and frosted veil + cyan border
     (``fog_preview``) or solid opaque white (``export_preview``) inside the mask.
-    When ``out`` and ``roi`` are provided, updates only ``roi`` expanded by 1 px in place
-    (sub-millisecond per brush move).
+    When ``secondary_mask`` is provided (other active non-selected fog masks),
+    renders them with a soft violet border in ``fog_preview`` and solid white in
+    ``export_preview``. When ``out`` and ``roi`` are provided, updates only ``roi``
+    expanded by 1 px in place (sub-millisecond per brush move).
     """
     h, w = mask.shape
     if out is None or out.shape != (h, w, 4) or out.dtype != np.uint8:
@@ -765,33 +792,57 @@ def render_fog_overlay_rgba(
 
     sub_buf = buf[y0:y1, x0:x1]
     sub_mask = mask[y0:y1, x0:x1] > 0
+    sub_sec = (
+        (secondary_mask[y0:y1, x0:x1] > 0)
+        if (secondary_mask is not None and secondary_mask.shape == (h, w))
+        else None
+    )
     sub_buf.fill(0)
 
-    if not np.any(sub_mask):
+    has_pri = bool(np.any(sub_mask))
+    has_sec = bool(sub_sec is not None and np.any(sub_sec))
+    if not has_pri and not has_sec:
         return buf
 
     if view_mode == "export_preview":
-        sub_buf[sub_mask] = OPAQUE_WHITE_RGBA
+        if has_sec and sub_sec is not None:
+            sub_buf[sub_sec] = OPAQUE_WHITE_RGBA
+        if has_pri:
+            sub_buf[sub_mask] = OPAQUE_WHITE_RGBA
         return buf
 
-    # Default fog_preview: frosted translucent white + 1-px icy-cyan contour
-    sub_buf[sub_mask] = _OVERLAY_VEIL_RGBA
-    # Read 1-px neighborhood from full mask so ROI edges never get false borders
     ny0 = max(0, y0 - 1)
     ny1 = min(h, y1 + 1)
     nx0 = max(0, x0 - 1)
     nx1 = min(w, x1 + 1)
     nh = y1 - y0
     nw = x1 - x0
-    pad = np.zeros((nh + 2, nw + 2), dtype=bool)
-    pad[
-        1 - (y0 - ny0) : 1 + nh + (ny1 - y1),
-        1 - (x0 - nx0) : 1 + nw + (nx1 - x1),
-    ] = mask[ny0:ny1, nx0:nx1] > 0
-    border = sub_mask & ~(
-        pad[:-2, 1:-1] & pad[2:, 1:-1] & pad[1:-1, :-2] & pad[1:-1, 2:]
-    )
-    sub_buf[border] = _OVERLAY_BORDER_RGBA
+
+    # Render secondary active masks first (lavender contour)
+    if has_sec and sub_sec is not None and secondary_mask is not None:
+        sub_buf[sub_sec] = _OVERLAY_SECONDARY_VEIL_RGBA
+        pad_s = np.zeros((nh + 2, nw + 2), dtype=bool)
+        pad_s[
+            1 - (y0 - ny0) : 1 + nh + (ny1 - y1),
+            1 - (x0 - nx0) : 1 + nw + (nx1 - x1),
+        ] = secondary_mask[ny0:ny1, nx0:nx1] > 0
+        s_border = sub_sec & ~(
+            pad_s[:-2, 1:-1] & pad_s[2:, 1:-1] & pad_s[1:-1, :-2] & pad_s[1:-1, 2:]
+        )
+        sub_buf[s_border] = _OVERLAY_SECONDARY_BORDER_RGBA
+
+    # Render primary (selected) mask on top (crisp frosted white + cyan contour)
+    if has_pri:
+        sub_buf[sub_mask] = _OVERLAY_VEIL_RGBA
+        pad = np.zeros((nh + 2, nw + 2), dtype=bool)
+        pad[
+            1 - (y0 - ny0) : 1 + nh + (ny1 - y1),
+            1 - (x0 - nx0) : 1 + nw + (nx1 - x1),
+        ] = mask[ny0:ny1, nx0:nx1] > 0
+        border = sub_mask & ~(
+            pad[:-2, 1:-1] & pad[2:, 1:-1] & pad[1:-1, :-2] & pad[1:-1, 2:]
+        )
+        sub_buf[border] = _OVERLAY_BORDER_RGBA
     return buf
 
 

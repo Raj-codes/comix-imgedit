@@ -11,7 +11,8 @@ Schema: [schema/manifest.v1.schema.json](schema/manifest.v1.schema.json) (JSON S
   pieces/s0001.png         # originally exported native-size piece PNGs
   masks/s0001.mask.png     # authoritative binary 8-bit mask PNG (absent for kind="rect")
   ownership.png            # partition mode only: 16-bit grayscale label map (0 = unowned)
-  fog/protection.mask.png  # optional: native-resolution binary 8-bit foreground protection mask
+  fog/fog1.mask.png        # optional: per-mask binary 8-bit foreground protection masks
+  fog/exports/<id>.mask.png # optional: immutable export protection snapshots for reimport
   blobs/<sha256>.png       # content-addressed replacement & edited-background versions
 ```
 
@@ -45,4 +46,4 @@ A portable bundle (`.cxpz`) is a ZIP archive of the project directory using forw
 | `ownership` | Partition mode only: `{path, id_table}`. |
 | `next_segment_seq` | Monotonic integer counter for lowercase IDs (`s0001`, `s0002`, …). |
 | `segments` | Array of immutable-placement segment records (`bbox`, `export_rect`, `geometry`, `mask`, `content`, `feather`, `context_margin_px`, `revision`). |
-| `fog_mask` | Optional nullable object for Foreground Protection / Fog Masking: `enabled`, `view_mode`, `mask_path`, `mask_sha256`, `area_px`, `blend_enabled`, `blend_radius_px`, `edited_background` (`ContentRef`), and `operations`. |
+| `fog_mask` | Optional nullable object for Foreground Protection / Fog Masking: `enabled`, `view_mode`, `masks` (independent `Fog 1`, `Fog 2`, … entries), `export_snapshots` (immutable export protection masks), `last_export_id`, `applied_export_id`, `blend_enabled`, `blend_radius_px`, `edited_background` (`ContentRef`), and legacy `mask_path` compatibility. |

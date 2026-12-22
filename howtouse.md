@@ -94,7 +94,7 @@
   - **Feather (`px`):** Default **OFF**. Softens edges strictly *inside* the binary mask in patch mode (automatically disabled in `partition` mode to prevent seams).
   - **Context margin (`px`):** Default `0`. Exports extra surrounding pixels so you can see context while painting, while compositing strictly inside the original inner mask.
 - **Constraints:** **Snap to edges** (snaps drags to neighboring segment edges), **Min / Max size**, and **Set ROI / Clear** (restricts tools and generators to a region of interest).
-- **Segments List:** Thumbnail, ID & name, shape kind, dimensions & pixel area, `Up ↑` / `Down ↓` z-order controls, and status chips: `Draft · Exported · Edited · Replaced · Missing · Rejected`.
+- **Segments List:** Thumbnail, ID & name, shape kind, dimensions & pixel area, `Up ↑` / `Down ↓` z-order controls, **`Delete`** button (supports single or `Ctrl`/`Shift` multi-selection, `Del`/`Backspace` key on canvas or list, and right-click context menu; when deleting segments with replacement edits, lets you explicitly choose **Remove segment definition only (keep edited pixels)** vs **Discard replacement edit & delete segment**, both undoable with `Ctrl+Z` without ever erasing underlying image pixels), and status chips: `Draft · Exported · Edited · Replaced · Missing · Rejected`.
 
 ---
 
@@ -103,20 +103,23 @@
 Use **Fog Mask** mode when you want to edit the **background** of an image in Krita or another external editor while keeping one or more foreground subjects (e.g., a character standing in a kitchen) 100% protected at their exact original coordinates:
 
 1. Click **Fog Mask** on the top bar (next to **Segments**). Your existing segments stay untouched.
-2. **Mask the foreground subjects** (multiple disconnected regions supported; zoom in for pixel-level refinement):
-   - **Tools (`FOG TOOLS` rail):** `Brush (G)`, `Eraser (X)`, `Circle`, `Ellipse (E)`, `Cloud Stamp`, `Polygon (P)`, `Freehand (L)`, `Rect (M)`, `Pan`.
-   - **Brush / Stamp Radius:** Adjust with the slider or spinbox (`1–250 px`).
-   - **Refinement:** Use **Expand +** / **Contract −** (`1–64 px`), offline **Auto-mask subject** (border-contrast/alpha heuristic — refine fine hair or translucent edges manually), **Clear**, and `Ctrl+Z` / `Ctrl+Shift+Z` undo/redo.
+2. **Manage multiple independent fog masks (`FOG MASKS` list):**
+   - Click **`+ New`** to create auto-named masks (`Fog 1`, `Fog 2`, `Fog 3`, …), double-click or click **Rename**, toggle each mask's **Active** checkbox independently, or **Delete** a mask (all undoable with `Ctrl+Z`).
+   - Overlapping active masks combine consistently via binary union; painting/erasing edits only the currently selected mask (cyan contour) while other active masks remain visible (soft violet contour).
+   - **Tools (`FOG TOOLS` rail):** `Brush (G)`, `Eraser (X)`, `Circle`, `Ellipse (E)`, `Cloud Stamp`, `Polygon (P)`, `Freehand (L)`, `Rect (M)`, `Pan`, plus `[` / `]` to resize brush/stamp on the fly.
+   - **Refinement:** Use **Expand +** / **Contract −** (`1–64 px`), offline **Auto-mask subject**, **Clear**, and `Ctrl+Z` / `Ctrl+Shift+Z` undo/redo.
 3. **Preview clearly before exporting:**
    - **Fog Preview (default):** Translucent frosted white veil + cyan contour so you can still see the subject while refining the mask.
    - **Opaque Export:** Shows the exact solid white `(255, 255, 255, 255)` pixels that will be written to the exported PNG.
    - **Original:** Shows the untouched immutable original image.
    - **Reconstructed** (or uncheck **Show Fog**): Reveals the protected original foreground over your edited background with zero fog.
 4. **Export & edit the background:**
+   - Choose **Export masks**: **All active masks**, **Selected mask only**, or **Highlighted masks in list** (multi-select with `Ctrl`/`Shift`).
    - Click **1. Export opaque-white masked PNG** (or **Edit masked PNG in Krita** for auto-launch + live save watching).
-   - The exported lossless PNG has the exact original canvas dimensions, visible background untouched, and concealed subjects replaced with opaque white `(255, 255, 255, 255)` — no foreground pixels leak into alpha or auxiliary layers.
-5. **Reimport & reveal:**
+   - The exported lossless PNG has the exact original canvas dimensions, visible background untouched, and concealed subjects replaced with opaque white `(255, 255, 255, 255)`. An immutable export protection snapshot is saved automatically so reimporting retains that export's exact protection geometry even if visible masks change later.
+5. **Reimport (or Resize & Reimport) & reveal:**
    - Click **2. Reimport edited background…** (opens automatically on Krita `Ctrl+S`).
+   - If the edited background has different pixel dimensions, Comix Fix never silently crops or stretches it — it offers to open the file in **Segment Resizer** (**Full Canvas · Fog Background** mode) where you choose **Fit**, **Fill / Crop**, or **Stretch** + resampling with a live reconstructed foreground preview before applying (or click **Resize & Reimport background…** directly).
    - Dimensions and canonical orientation are strictly validated (mismatches are rejected with `E_SIZE_MISMATCH` rather than stretched). Inspect **Reconstructed (After)**, **Before (`Tab`)**, and **Diff Heatmap** (green = background edits, amber = ignored edits inside protected mask), then click **Apply background**.
    - Choose **Exact preservation (pixel-identical)** *(default)* or opt-in **Boundary blend** (`1–24 px` interior feather).
    - Uncheck **Show Fog** (or click **Reconstructed**) to reveal your original foreground over the edited background, then click **3. Export final reconstructed PNG**. White export fog is **never** baked into the output.

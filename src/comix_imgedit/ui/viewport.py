@@ -26,7 +26,7 @@ from PySide6.QtGui import (
     QPolygonF,
     QWheelEvent,
 )
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QMenu, QWidget
 
 from comix_imgedit.contracts import RectI, SegmentKind, SegmentRecord, SegmentState
 from comix_imgedit.core.fog_mask import (
@@ -257,6 +257,7 @@ class ViewportWidget(QWidget):
     shape_drawn = Signal(object, object)
     cut_drawn = Signal(str, object)
     segment_selected = Signal(str)
+    segment_delete_requested = Signal(str)
     file_dropped = Signal(str)
     file_dropped_on_segment = Signal(str, str)
     tool_changed = Signal(object)
@@ -306,6 +307,8 @@ class ViewportWidget(QWidget):
         self._fog_circle_preview: tuple[float, float, float] | None = None
         # Real-time zero-latency fog overlay state (separate from mipmap pyramid)
         self._live_fog_mask: np.ndarray | None = None
+        self._secondary_fog_mask: np.ndarray | None = None
+        self._primary_fog_active: bool = True
         self._fog_overlay_arr: np.ndarray | None = None
         self._fog_overlay_qimage: QImage | None = None
         self._fog_view_mode: str = "fog_preview"
@@ -601,13 +604,26 @@ class ViewportWidget(QWidget):
         view_mode: str = "fog_preview",
         fog_visible: bool = True,
         dirty_rect: RectI | None = None,
+        secondary_mask: np.ndarray | None = None,
+        primary_active: bool = True,
     ) -> None:
         """Update the live fog overlay buffer without rebuilding base image mipmaps."""
         mode_changed = (
-            view_mode != self._fog_view_mode or bool(fog_visible) != self._fog_visible
+            view_mode != self._fog_view_mode
+            or bool(fog_visible) != self._fog_visible
+            or bool(primary_active) != self._primary_fog_active
         )
+        sec_changed = (secondary_mask is None) != (self._secondary_fog_mask is None)
+        if not sec_changed and secondary_mask is not None and self._secondary_fog_mask is not None:
+            sec_changed = not np.array_equal(secondary_mask, self._secondary_fog_mask)
         self._fog_view_mode = str(view_mode)
         self._fog_visible = bool(fog_visible)
+        self._primary_fog_active = bool(primary_active)
+        self._secondary_fog_mask = (
+            np.ascontiguousarray(secondary_mask, dtype=np.uint8).copy()
+            if secondary_mask is not None
+            else None
+        )
         if mask is None:
             self._live_fog_mask = None
             self._fog_overlay_arr = None
@@ -622,14 +638,25 @@ class ViewportWidget(QWidget):
             or self._fog_overlay_arr is None
             or self._fog_overlay_arr.shape != (h, w, 4)
         )
-        if shape_changed or mode_changed or dirty_rect is None:
+        render_pri = (
+            self._live_fog_mask
+            if self._primary_fog_active and self._live_fog_mask is not None
+            else np.zeros((h, w), dtype=np.uint8)
+        )
+        if shape_changed or mode_changed or sec_changed or dirty_rect is None:
             self._live_fog_mask = np.ascontiguousarray(mask, dtype=np.uint8).copy()
+            render_pri = (
+                self._live_fog_mask
+                if self._primary_fog_active
+                else np.zeros((h, w), dtype=np.uint8)
+            )
             self._fog_overlay_arr = render_fog_overlay_rgba(
-                self._live_fog_mask,
+                render_pri,
                 view_mode=self._fog_view_mode,
                 fog_visible=self._fog_visible,
                 out=self._fog_overlay_arr if not shape_changed else None,
                 roi=None,
+                secondary_mask=self._secondary_fog_mask,
             )
             self._fog_overlay_qimage = _wrap_rgba_qimage(self._fog_overlay_arr)
             self.update()
@@ -648,12 +675,18 @@ class ViewportWidget(QWidget):
         """Re-render only the dirty canonical region of the fog overlay and repaint it."""
         if self._live_fog_mask is None or self._fog_overlay_arr is None:
             return
+        render_pri = (
+            self._live_fog_mask
+            if self._primary_fog_active
+            else np.zeros_like(self._live_fog_mask)
+        )
         render_fog_overlay_rgba(
-            self._live_fog_mask,
+            render_pri,
             view_mode=self._fog_view_mode,
             fog_visible=self._fog_visible,
             out=self._fog_overlay_arr,
             roi=dirty,
+            secondary_mask=self._secondary_fog_mask,
         )
         dirty_view = self.canonical_rect_to_view(dirty)
         pad = 10
@@ -1363,6 +1396,21 @@ class ViewportWidget(QWidget):
                 self.cancel_active_drawing()
                 event.accept()
                 return
+            if not self._fog_mode_active:
+                px, py = self.pick_pixel(pos.x(), pos.y())
+                hit = self._pick_topmost_segment(px, py)
+                if hit is not None:
+                    if hit.id != self._selected_id:
+                        self._selected_id = hit.id
+                        self.segment_selected.emit(hit.id)
+                        self.update()
+                    menu = QMenu(self)
+                    del_act = menu.addAction(f"Delete segment '{hit.id}'…")
+                    chosen = menu.exec(event.globalPosition().toPoint())
+                    if chosen == del_act:
+                        self.segment_delete_requested.emit(hit.id)
+                    event.accept()
+                    return
 
         is_pan_click = btn == Qt.MouseButton.LeftButton and (
             self._space_held or self._tool == ViewportTool.PAN
@@ -1981,6 +2029,12 @@ class ViewportWidget(QWidget):
             self.set_tool(target_tool)
             event.accept()
             return
+
+        if key in {Qt.Key.Key_Delete, Qt.Key.Key_Backspace} and not self._fog_mode_active:
+            if self._selected_id is not None:
+                self.segment_delete_requested.emit(self._selected_id)
+                event.accept()
+                return
 
         if key in {
             Qt.Key.Key_Left,

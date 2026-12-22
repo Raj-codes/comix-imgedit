@@ -59,7 +59,7 @@ from comix_imgedit.contracts import (
 )
 from comix_imgedit.ui.dialogs import BatchSummaryDialog, ReconstructionDialog
 from comix_imgedit.ui.fog_panel import FogPanelWidget, FogReimportDialog
-from comix_imgedit.ui.inspector import InspectorWidget
+from comix_imgedit.ui.inspector import DeleteSegmentsDialog, InspectorWidget
 from comix_imgedit.ui.replace_review import ReplaceReviewDialog
 from comix_imgedit.ui.segment_resizer import SegmentResizerWidget
 from comix_imgedit.ui.tool_icons import make_tool_icon
@@ -745,6 +745,7 @@ class MainWindow(QMainWindow):
         self.viewport.fog_circle_drawn.connect(self._on_viewport_fog_circle_drawn)
         self.viewport.fog_brush_radius_step.connect(self._on_fog_brush_radius_step)
         self.viewport.segment_selected.connect(self._on_segment_selected)
+        self.viewport.segment_delete_requested.connect(self._on_canvas_segment_delete)
         self.viewport.file_dropped.connect(self.handle_dropped_file)
         self.viewport.file_dropped_on_segment.connect(self._on_file_dropped_on_segment)
         self.viewport.tool_changed.connect(self._sync_tool_buttons)
@@ -765,6 +766,7 @@ class MainWindow(QMainWindow):
         self.inspector.rect_committed.connect(self._on_inspector_rect_committed)
         self.inspector.duplicate_requested.connect(self._on_inspector_duplicate_requested)
         self.inspector.segment_selected.connect(self._on_segment_selected)
+        self.inspector.delete_requested.connect(self._on_inspector_delete_requested)
         self.inspector.z_order_changed.connect(self._on_inspector_z_order_changed)
         self.inspector.feather_changed.connect(self._on_inspector_feather_changed)
         self.inspector.context_margin_changed.connect(self._on_inspector_margin_changed)
@@ -783,7 +785,13 @@ class MainWindow(QMainWindow):
         self.fog_panel.export_masked_requested.connect(self._on_fog_export_masked_clicked)
         self.fog_panel.edit_masked_krita_requested.connect(self._on_fog_edit_krita_clicked)
         self.fog_panel.reimport_bg_requested.connect(self._on_fog_reimport_bg_clicked)
+        self.fog_panel.resize_reimport_bg_requested.connect(self._on_fog_resize_reimport_clicked)
         self.fog_panel.export_final_requested.connect(self._on_fog_export_final_clicked)
+        self.fog_panel.add_mask_requested.connect(self._on_fog_add_mask_clicked)
+        self.fog_panel.mask_selected.connect(self._on_fog_mask_selected)
+        self.fog_panel.mask_active_toggled.connect(self._on_fog_mask_active_toggled)
+        self.fog_panel.rename_mask_requested.connect(self._on_fog_mask_renamed)
+        self.fog_panel.delete_mask_requested.connect(self._on_fog_mask_deleted)
 
         self.right_pane_stack.addWidget(self.inspector)
         self.right_pane_stack.addWidget(self.fog_panel)
@@ -796,6 +804,7 @@ class MainWindow(QMainWindow):
         self.segment_resizer.file_dropped.connect(self.import_resizer_image)
         self.segment_resizer.save_resized_requested.connect(self._on_resizer_save_clicked)
         self.segment_resizer.replace_segment_requested.connect(self.apply_resizer_to_segment)
+        self.segment_resizer.apply_fog_bg_requested.connect(self.apply_resizer_as_fog_background)
         self.segment_resizer.segment_choice_changed.connect(self._on_resizer_segment_chosen)
         self.segment_resizer.resize_error.connect(self.show_comix_error)
 
@@ -1413,7 +1422,7 @@ class MainWindow(QMainWindow):
         if self._workspace_mode == "fog" and self.controller.base_raster is not None:
             self._refresh_fog_display(
                 fit=False,
-                underlay_changed=(self.controller.fog_edited_bg is not None or dirty is None),
+                underlay_changed=True,
                 dirty_rect=dirty,
             )
         elif dirty is not None and self.controller.composite_raster is not None:
@@ -1432,7 +1441,7 @@ class MainWindow(QMainWindow):
         if self._workspace_mode == "fog" and self.controller.base_raster is not None:
             self._refresh_fog_display(
                 fit=False,
-                underlay_changed=(self.controller.fog_edited_bg is not None or dirty is None),
+                underlay_changed=True,
                 dirty_rect=dirty,
             )
         elif dirty is not None and self.controller.composite_raster is not None:
@@ -1795,6 +1804,7 @@ class MainWindow(QMainWindow):
         has_base = self.controller.is_open and self.controller.base_raster is not None
         self.fog_panel.set_document_open(has_base)
         if not has_base or self.controller.manifest is None:
+            self.fog_panel.sync_mask_list([], None)
             self.fog_panel.sync_state(
                 protected_px=0,
                 total_px=0,
@@ -1807,11 +1817,10 @@ class MainWindow(QMainWindow):
             return
         cw = self.controller.manifest.canvas.width
         ch = self.controller.manifest.canvas.height
-        protected_px = (
-            int(np.count_nonzero(self.controller.fog_mask))
-            if self.controller.fog_mask is not None
-            else 0
-        )
+        entries = self.controller.get_fog_mask_entries()
+        self.fog_panel.sync_mask_list(entries, self.controller.selected_fog_mask_id)
+        combined = self.controller.fog_mask
+        protected_px = int(np.count_nonzero(combined)) if combined is not None else 0
         self.fog_panel.sync_state(
             protected_px=protected_px,
             total_px=cw * ch,
@@ -1831,13 +1840,30 @@ class MainWindow(QMainWindow):
     ) -> None:
         if not self.controller.is_open or self.controller.base_raster is None:
             return
-        mask = self.controller.ensure_fog_mask()
+        entries = self.controller.get_fog_mask_entries()
+        cw = self.controller.manifest.canvas.width if self.controller.manifest else 0
+        ch = self.controller.manifest.canvas.height if self.controller.manifest else 0
+        if not entries:
+            self.controller.ensure_fog_mask()
+            entries = self.controller.get_fog_mask_entries()
+        sel_id = self.controller.selected_fog_mask_id
+        sel_entry = next((e for e in entries if e.id == sel_id), None)
+        if sel_entry is not None:
+            primary_mask = self.controller.get_fog_mask_array(sel_entry.id)
+            primary_active = bool(sel_entry.active)
+        else:
+            primary_mask = np.zeros((ch, cw), dtype=np.uint8)
+            primary_active = False
+        secondary_mask = self.controller.get_other_active_fog_masks_union(
+            exclude_id=sel_entry.id if sel_entry else None
+        )
+
         if self._workspace_mode == "fog":
             need_full_underlay = (
                 fit
                 or underlay_changed
                 or not self.viewport.has_raster
-                or self.viewport.canvas_size != (mask.shape[1], mask.shape[0])
+                or self.viewport.canvas_size != (cw, ch)
             )
             if need_full_underlay:
                 self.viewport.set_raster(self.controller.get_fog_underlay_raster(), fit=fit)
@@ -1849,13 +1875,68 @@ class MainWindow(QMainWindow):
                 else:
                     self.viewport.set_raster(self.controller.get_fog_underlay_raster(), fit=False)
             self.viewport.set_fog_overlay(
-                mask,
+                primary_mask,
                 view_mode=self.controller.fog_view_mode,
                 fog_visible=self.controller.fog_visible,
                 dirty_rect=dirty_rect if not need_full_underlay else None,
+                secondary_mask=secondary_mask,
+                primary_active=primary_active,
             )
         self._sync_fog_panel_ui()
         self._refresh_action_states()
+
+    def _on_fog_add_mask_clicked(self) -> None:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return
+        self.dismiss_error()
+        entry = self.controller.add_fog_mask()
+        self._refresh_fog_display(fit=False)
+        self.toast.show_toast(f"Created {entry.name}")
+
+    def _on_fog_mask_selected(self, mask_id: str) -> None:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return
+        try:
+            self.controller.select_fog_mask(mask_id)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return
+        self._refresh_fog_display(fit=False)
+
+    def _on_fog_mask_active_toggled(self, mask_id: str, active: bool) -> None:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return
+        try:
+            entry = self.controller.set_fog_mask_active(mask_id, active)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return
+        self._refresh_fog_display(fit=False)
+        state_s = "activated" if active else "deactivated"
+        self.toast.show_toast(f"{entry.name} {state_s}")
+
+    def _on_fog_mask_renamed(self, mask_id: str, new_name: str) -> None:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return
+        try:
+            entry = self.controller.rename_fog_mask(mask_id, new_name)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return
+        self._sync_fog_panel_ui()
+        self._refresh_action_states()
+        self.toast.show_toast(f"Renamed fog mask to '{entry.name}'")
+
+    def _on_fog_mask_deleted(self, mask_id: str) -> None:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return
+        try:
+            self.controller.delete_fog_mask(mask_id)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return
+        self._refresh_fog_display(fit=False)
+        self.toast.show_toast("Deleted fog mask (Ctrl+Z to undo)")
 
     def apply_fog_brush(
         self,
@@ -1972,10 +2053,27 @@ class MainWindow(QMainWindow):
             return Path(self.controller.manifest.base.source_filename).stem
         return "canvas"
 
-    def export_fog_masked_to(self, out_path: Path | str) -> Path | None:
+    def _resolve_panel_fog_export_args(self) -> tuple[str, list[str] | None]:
+        scope = self.fog_panel.export_scope()
+        if scope == "multi":
+            ids = self.fog_panel.highlighted_mask_ids()
+            if ids:
+                return "multi", ids
+            return "selected", None
+        return scope, None
+
+    def export_fog_masked_to(
+        self,
+        out_path: Path | str,
+        *,
+        scope: str = "active",
+        mask_ids: list[str] | None = None,
+    ) -> Path | None:
         self.dismiss_error()
         try:
-            saved = self.controller.export_fog_masked_image(out_path)
+            saved = self.controller.export_fog_masked_image(
+                out_path, scope=scope, mask_ids=mask_ids
+            )
         except ComixError as err:
             self.show_comix_error(err)
             return None
@@ -2003,7 +2101,8 @@ class MainWindow(QMainWindow):
             "PNG Image (*.png)",
         )
         if file_path:
-            self.export_fog_masked_to(file_path)
+            scope, ids = self._resolve_panel_fog_export_args()
+            self.export_fog_masked_to(file_path, scope=scope, mask_ids=ids)
 
     def _on_fog_edit_krita_clicked(self) -> None:
         if not self.controller.is_open or self.controller.base_raster is None:
@@ -2016,7 +2115,8 @@ class MainWindow(QMainWindow):
             )
             return
         target = self.ensure_output_dir() / f"{self._fog_default_stem()}_fog_masked.png"
-        saved = self.export_fog_masked_to(target)
+        scope, ids = self._resolve_panel_fog_export_args()
+        saved = self.export_fog_masked_to(target, scope=scope, mask_ids=ids)
         if saved is None:
             return
         if self._fog_watcher is None:
@@ -2039,13 +2139,20 @@ class MainWindow(QMainWindow):
     def prepare_fog_reimport_dialog(
         self,
         png_path: Path | str,
+        *,
+        export_id: str | None = None,
     ) -> tuple[FogReimportDialog, CanonicalRaster] | None:
         if not self.controller.is_open or self.controller.base_raster is None:
             return None
         self.dismiss_error()
         src = Path(png_path)
         try:
-            candidate, stats = self.controller.prepare_fog_background_reimport(src)
+            decoded = self.controller.codec.decode_image(src)
+            candidate, stats, prot_mask, resolved_exp_id = (
+                self.controller.prepare_fog_background_raster_reimport(
+                    decoded, src.name, export_id=export_id
+                )
+            )
         except ComixError as err:
             self.show_comix_error(err)
             return None
@@ -2053,11 +2160,10 @@ class MainWindow(QMainWindow):
         from comix_imgedit.core.fog_mask import reconstruct_with_fog_protection
 
         before = self.controller.get_fog_reconstructed_raster()
-        mask = self.controller.ensure_fog_mask()
         after = reconstruct_with_fog_protection(
             self.controller.base_raster.data,
             candidate.data,
-            mask,
+            prot_mask,
             blend_enabled=self.controller.fog_blend_enabled,
             blend_radius_px=self.controller.fog_blend_radius_px,
         )
@@ -2073,7 +2179,9 @@ class MainWindow(QMainWindow):
 
         def _apply_bg() -> None:
             try:
-                self.controller.apply_fog_background_reimport(candidate, src.name)
+                self.controller.apply_fog_background_reimport(
+                    candidate, src.name, export_id=resolved_exp_id
+                )
             except ComixError as exc:
                 self.show_comix_error(exc)
                 return
@@ -2093,8 +2201,9 @@ class MainWindow(QMainWindow):
         png_path: Path | str,
         *,
         modal: bool = True,
+        export_id: str | None = None,
     ) -> FogReimportDialog | bool | None:
-        prepared = self.prepare_fog_reimport_dialog(png_path)
+        prepared = self.prepare_fog_reimport_dialog(png_path, export_id=export_id)
         if prepared is None:
             return False if modal else None
         dlg, _cand = prepared
@@ -2103,6 +2212,58 @@ class MainWindow(QMainWindow):
             return code == int(QDialog.DialogCode.Accepted)
         dlg.show()
         return dlg
+
+    def open_fog_background_in_resizer(
+        self,
+        png_path: Path | str,
+        *,
+        export_id: str | None = None,
+    ) -> bool:
+        """Load an edited background PNG into Segment Resizer in Full Canvas · Fog BG mode."""
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return False
+        self.dismiss_error()
+        src = Path(png_path)
+        try:
+            decoded = self.controller.codec.decode_image(src)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return False
+        prot_mask, resolved_exp_id, _ = self.controller.resolve_fog_reimport_protection(
+            decoded, export_id=export_id
+        )
+        assert self.controller.manifest is not None
+        self.segment_resizer.sync_fog_context(
+            canvas_size=(
+                self.controller.manifest.canvas.width,
+                self.controller.manifest.canvas.height,
+            ),
+            base_raster=self.controller.base_raster.data,
+            protection_mask=prot_mask,
+            blend_enabled=self.controller.fog_blend_enabled,
+            blend_radius_px=self.controller.fog_blend_radius_px,
+        )
+        self._sync_resizer_segments()
+        self.segment_resizer.set_target_fog_background(export_id=resolved_exp_id)
+        self.segment_resizer.set_source_image(decoded, src)
+        self.set_workspace_mode("resizer")
+        self.toast.show_toast(
+            f"Opened {src.name} ({decoded.width}×{decoded.height} px) in Segment Resizer "
+            "for Fog Background resizing"
+        )
+        return True
+
+    def _on_fog_resize_reimport_clicked(self) -> None:
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Choose Edited Background to Resize & Reimport",
+            str(self._output_dir),
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)",
+        )
+        if file_path:
+            self.open_fog_background_in_resizer(file_path)
 
     def _on_fog_reimport_bg_clicked(self) -> None:
         if not self.controller.is_open or self.controller.base_raster is None:
@@ -2113,8 +2274,30 @@ class MainWindow(QMainWindow):
             str(self._output_dir),
             "PNG Image (*.png)",
         )
-        if file_path:
-            self.trigger_fog_reimport_dialog(file_path, modal=True)
+        if not file_path:
+            return
+        src = Path(file_path)
+        try:
+            self.controller.prepare_fog_background_reimport(src)
+        except ComixError as err:
+            if err.code == ErrorCode.E_SIZE_MISMATCH and "actual_width" in err.details:
+                ans = QMessageBox.question(
+                    self,
+                    "Background Dimensions Differ — Resize in Segment Resizer?",
+                    f"{err.message}\n\n"
+                    "Comix Fix never silently crops or stretches backgrounds.\n"
+                    "Open this file in Segment Resizer to resize it to the exact original "
+                    "canvas dimensions with preview and aspect-ratio controls?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                )
+                if ans == QMessageBox.StandardButton.Yes:
+                    self.open_fog_background_in_resizer(src)
+                else:
+                    self.show_comix_error(err)
+                return
+            self.show_comix_error(err)
+            return
+        self.trigger_fog_reimport_dialog(src, modal=True)
 
     def _on_fog_export_final_clicked(self) -> None:
         if not self.controller.is_open or self.controller.base_raster is None:
@@ -2175,6 +2358,73 @@ class MainWindow(QMainWindow):
     def _on_inspector_z_order_changed(self, seg_id: str, delta: int) -> None:
         self.move_segment_z(seg_id, delta)
 
+    def _on_inspector_delete_requested(self, seg_ids: list[str]) -> None:
+        self.delete_segments_by_ids(seg_ids)
+
+    def _on_canvas_segment_delete(self, seg_id: str) -> None:
+        self.delete_segments_by_ids([seg_id])
+
+    def delete_segments_by_ids(
+        self,
+        seg_ids: list[str],
+        *,
+        keep_replacement_pixels: bool | None = None,
+    ) -> list[str]:
+        """Delete one or more segments with explicit handling when replacements exist."""
+        if not self.controller.is_open or self.controller.manifest is None or not seg_ids:
+            return []
+        self.dismiss_error()
+        valid_segs: list[SegmentRecord] = []
+        seen: set[str] = set()
+        for sid in seg_ids:
+            seg = self.controller.manifest.get_segment(sid)
+            if seg is not None and seg.id not in seen:
+                seen.add(seg.id)
+                valid_segs.append(seg)
+        if not valid_segs:
+            return []
+
+        replaced_ids = [s.id for s in valid_segs if s.content.current is not None]
+        keep_flag = False
+        if keep_replacement_pixels is not None:
+            keep_flag = bool(keep_replacement_pixels)
+        elif replaced_ids:
+            dlg = DeleteSegmentsDialog(
+                total_count=len(valid_segs),
+                replaced_ids=replaced_ids,
+                parent=self,
+            )
+            if dlg.exec() != int(QDialog.DialogCode.Accepted) or dlg.choice is None:
+                return []
+            keep_flag = dlg.choice == "keep"
+
+        try:
+            removed = self.controller.delete_segments(
+                [s.id for s in valid_segs],
+                keep_replacement_pixels=keep_flag,
+            )
+        except ComixError as err:
+            self.show_comix_error(err)
+            return []
+
+        for rid in removed:
+            w = self._piece_watchers.pop(rid, None)
+            if w is not None:
+                w.stop()
+
+        if self._selected_id in seen:
+            rem_segs = self.controller.manifest.segments
+            self._selected_id = rem_segs[-1].id if rem_segs else None
+        if self.controller.composite_raster is not None and self._workspace_mode != "fog":
+            self.viewport.set_raster(self.controller.composite_raster, fit=False)
+        self._sync_segments_ui()
+        self._refresh_action_states()
+        mode_note = " (kept edited pixels)" if (replaced_ids and keep_flag) else ""
+        self.toast.show_toast(
+            f"Deleted {len(removed)} segment(s){mode_note} (Ctrl+Z to undo)"
+        )
+        return removed
+
     def _on_segment_selected(self, seg_id: str) -> None:
         self._selected_id = seg_id or None
         self.inspector.clear_inline_error()
@@ -2187,13 +2437,84 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "segment_resizer"):
             return
         if not self.controller.is_open or self.controller.manifest is None:
+            self.segment_resizer.sync_fog_context(
+                canvas_size=None, base_raster=None, protection_mask=None
+            )
             self.segment_resizer.sync_segments([], None, masks={})
             return
+        cw = self.controller.manifest.canvas.width
+        ch = self.controller.manifest.canvas.height
+        if self.controller.base_raster is not None:
+            prot_mask, _exp_id, _ = self.controller.resolve_fog_reimport_protection(
+                self.segment_resizer.source_raster,
+                export_id=self.segment_resizer.pending_fog_export_id,
+            )
+            self.segment_resizer.sync_fog_context(
+                canvas_size=(cw, ch),
+                base_raster=self.controller.base_raster.data,
+                protection_mask=prot_mask,
+                blend_enabled=self.controller.fog_blend_enabled,
+                blend_radius_px=self.controller.fog_blend_radius_px,
+            )
+        else:
+            self.segment_resizer.sync_fog_context(
+                canvas_size=None, base_raster=None, protection_mask=None
+            )
         self.segment_resizer.sync_segments(
             self.controller.manifest.segments,
             self._selected_id,
             masks=self.controller.masks,
         )
+
+    def apply_resizer_as_fog_background(self, export_id: str | None = None) -> bool:
+        """Apply the Segment Resizer's full-canvas resized output as the Fog edited background."""
+        if not self.controller.is_open or self.controller.base_raster is None:
+            self.show_error(
+                "Open a base image before applying a Fog Background.",
+                ErrorCode.E_UNKNOWN_ID,
+            )
+            return False
+        res = self.segment_resizer.last_result
+        if res is None:
+            self.show_error(
+                "Import an external background image before applying.",
+                ErrorCode.E_CORRUPT_FILE,
+            )
+            return False
+
+        self.dismiss_error()
+        src_name = (
+            self.segment_resizer.source_path.name
+            if self.segment_resizer.source_path is not None
+            else "resized_fog_bg.png"
+        )
+        src_raster = self.segment_resizer.source_raster
+        candidate = CanonicalRaster(
+            data=np.ascontiguousarray(res.raster, dtype=np.uint8),
+            icc_profile=src_raster.icc_profile if src_raster is not None else None,
+            text_metadata=dict(src_raster.text_metadata) if src_raster is not None else {},
+        )
+        try:
+            self.controller.apply_fog_background_reimport(
+                candidate,
+                src_name,
+                export_id=export_id or self.segment_resizer.pending_fog_export_id,
+            )
+        except ComixError as err:
+            self.show_comix_error(err)
+            return False
+
+        # Reveal preserved foreground over resized background cleanly on Fog Mask tab
+        self.controller.set_fog_visible(False)
+        self.controller.set_fog_view_mode("reconstructed")
+        if self.segment_resizer.return_after_replace_check.isChecked():
+            self.set_workspace_mode("fog")
+        self._refresh_fog_display(fit=False, underlay_changed=True)
+        self.toast.show_toast(
+            f"Applied resized Fog Background ({res.target_width}×{res.target_height} px) "
+            "— protected foreground preserved (Ctrl+Z to undo)"
+        )
+        return True
 
     def _on_resizer_segment_chosen(self, seg_id: str) -> None:
         if seg_id and seg_id != self._selected_id:
