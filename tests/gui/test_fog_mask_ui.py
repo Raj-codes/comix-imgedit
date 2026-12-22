@@ -172,3 +172,117 @@ def test_gui_fog_mode_switching_tools_and_full_roundtrip(qtbot, tmp_path: Path) 
         120,
     ))
     assert seg is not None
+
+
+def test_gui_fog_tool_icons_realtime_stroke_and_low_latency(qtbot, tmp_path: Path) -> None:
+    """Verify tool icons, simultaneous real-time painting during drag, and snappy latency."""
+    import time
+
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QMouseEvent
+
+    # Realistic full-HD canvas (1080x1920) to verify zero-latency responsiveness
+    img_path = tmp_path / "hd_scene.png"
+    arr = np.full((1920, 1080, 4), [110, 130, 155, 255], dtype=np.uint8)
+    Codec().save_png(arr, img_path)
+
+    win = MainWindow(
+        engine=Engine(),
+        codec=Codec(),
+        store=ProjectStore(),
+        output_dir=tmp_path / "out",
+    )
+    qtbot.addWidget(win)
+    win.resize(1280, 800)
+    win.show()
+    assert win.open_image_path(img_path)
+    win.mode_fog_btn.click()
+
+    # Every mode & fog tool button must have a crisp non-null vector icon
+    assert not win.mode_fog_btn.icon().isNull()
+    assert not win.mode_segments_btn.icon().isNull()
+    for btn in win._fog_tool_button_map.values():
+        assert not btn.icon().isNull()
+
+    vp = win.viewport
+    vp.set_fog_brush_radius(28.0)
+
+    def _send_mouse(etype: QEvent.Type, pt: QPointF, btn: Qt.MouseButton, btns: Qt.MouseButton):
+        ev = QMouseEvent(
+            etype,
+            pt,
+            vp.mapToGlobal(pt),
+            btn,
+            btns,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        if etype == QEvent.Type.MouseButtonPress:
+            vp.mousePressEvent(ev)
+        elif etype == QEvent.Type.MouseMove:
+            vp.mouseMoveEvent(ev)
+        elif etype == QEvent.Type.MouseButtonRelease:
+            vp.mouseReleaseEvent(ev)
+
+    # Start a live brush drag on the 1080x1920 canvas
+    p0 = vp.canonical_to_view(300.0, 400.0)
+    _send_mouse(
+        QEvent.Type.MouseButtonPress, p0, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton
+    )
+    # Fog pixels MUST appear immediately on press BEFORE mouseRelease!
+    assert vp._live_fog_mask is not None
+    assert int(vp._live_fog_mask[400, 300]) == 255
+    assert vp._fog_overlay_arr is not None
+    assert int(vp._fog_overlay_arr[400, 300, 3]) > 0
+
+    move_times_ms: list[float] = []
+    for i in range(1, 31):
+        pi = vp.canonical_to_view(300.0 + i * 10.0, 400.0 + i * 6.0)
+        t0 = time.perf_counter()
+        _send_mouse(
+            QEvent.Type.MouseMove, pi, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton
+        )
+        move_times_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    # Mid-stroke pixels are already live in the overlay!
+    assert int(vp._live_fog_mask[490, 450]) == 255
+    assert int(vp._fog_overlay_arr[490, 450, 3]) > 0
+
+    # Release commits cleanly in a single fast delta undo step
+    t_rel0 = time.perf_counter()
+    p_end = vp.canonical_to_view(600.0, 580.0)
+    _send_mouse(
+        QEvent.Type.MouseButtonRelease, p_end, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton
+    )
+    rel_ms = (time.perf_counter() - t_rel0) * 1000.0
+
+    avg_move_ms = sum(move_times_ms) / len(move_times_ms)
+    assert avg_move_ms < 8.0, f"Brush move too slow: {avg_move_ms:.2f} ms"
+    assert rel_ms < 25.0, f"Brush release commit too slow: {rel_ms:.2f} ms"
+    assert win.controller.fog_mask is not None
+    assert int(win.controller.fog_mask[490, 450]) == 255
+
+    # Live Eraser removes pixels simultaneously during drag
+    win.fog_eraser_btn.click()
+    pe = vp.canonical_to_view(450.0, 490.0)
+    _send_mouse(
+        QEvent.Type.MouseButtonPress, pe, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton
+    )
+    assert int(vp._live_fog_mask[490, 450]) == 0
+    assert int(vp._fog_overlay_arr[490, 450, 3]) == 0
+    _send_mouse(
+        QEvent.Type.MouseButtonRelease, pe, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton
+    )
+    assert int(win.controller.fog_mask[490, 450]) == 0
+
+    # [ and ] keyboard resize shortcuts work smoothly
+    cur_r = win.fog_panel.brush_size_spin.value()
+    qtbot.keyClick(vp, Qt.Key.Key_BracketRight)
+    assert win.fog_panel.brush_size_spin.value() > cur_r
+    qtbot.keyClick(vp, Qt.Key.Key_BracketLeft)
+    assert win.fog_panel.brush_size_spin.value() == cur_r
+
+    # Hover + Cloud Stamp live silhouette paint must render cleanly without error
+    win.fog_cloud_btn.click()
+    vp._hover_view = vp.canonical_to_view(500.0, 600.0)
+    vp._has_hover = True
+    assert not vp.grab().isNull()

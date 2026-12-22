@@ -29,6 +29,13 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 from comix_imgedit.contracts import RectI, SegmentKind, SegmentRecord, SegmentState
+from comix_imgedit.core.fog_mask import (
+    CLOUD_LOBES,
+    render_fog_overlay_rgba,
+    stamp_capsule_roi,
+    stamp_cloud_roi,
+)
+from comix_imgedit.ui.tool_icons import make_precision_crosshair_cursor, make_tool_pixmap
 
 MIN_ZOOM = 0.02
 MAX_ZOOM = 64.0
@@ -72,6 +79,7 @@ class _DragMode(StrEnum):
     DRAW_FREEHAND = "draw_freehand"
     DRAW_CUT = "draw_cut"
     DRAW_FOG_BRUSH = "draw_fog_brush"
+    DRAW_FOG_CLOUD = "draw_fog_cloud"
     DRAW_FOG_CIRCLE = "draw_fog_circle"
     DRAG_BEZIER_HANDLE = "drag_bezier_handle"
     MOVE_DRAFT = "move_draft"
@@ -253,8 +261,10 @@ class ViewportWidget(QWidget):
     file_dropped_on_segment = Signal(str, str)
     tool_changed = Signal(object)
     fog_brush_stroke = Signal(object, float, bool)
+    fog_live_stroke_finished = Signal(object, object, str, object, object)
     fog_cloud_stamped = Signal(float, float, float)
     fog_circle_drawn = Signal(float, float, float)
+    fog_brush_radius_step = Signal(int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -294,6 +304,17 @@ class ViewportWidget(QWidget):
         self._fog_brush_radius: float = 28.0
         self._fog_stroke_points: list[tuple[float, float]] = []
         self._fog_circle_preview: tuple[float, float, float] | None = None
+        # Real-time zero-latency fog overlay state (separate from mipmap pyramid)
+        self._live_fog_mask: np.ndarray | None = None
+        self._fog_overlay_arr: np.ndarray | None = None
+        self._fog_overlay_qimage: QImage | None = None
+        self._fog_view_mode: str = "fog_preview"
+        self._fog_visible: bool = True
+        self._fog_stroke_before: np.ndarray | None = None
+        self._fog_stroke_dirty: RectI | None = None
+        self._fog_cloud_last_pt: tuple[float, float] | None = None
+        self._fog_cloud_count: int = 0
+        self._last_cursor_qrect: QRect | None = None
 
         self._segments: list[SegmentRecord] = []
         self._masks: dict[str, np.ndarray] = {}
@@ -362,6 +383,14 @@ class ViewportWidget(QWidget):
         self.update()
 
     def cancel_active_drawing(self) -> None:
+        if (
+            self._drag_mode in {_DragMode.DRAW_FOG_BRUSH, _DragMode.DRAW_FOG_CLOUD}
+            and self._fog_stroke_before is not None
+            and self._live_fog_mask is not None
+        ):
+            self._live_fog_mask[...] = self._fog_stroke_before
+            if self._fog_stroke_dirty is not None:
+                self._refresh_fog_overlay_roi(self._fog_stroke_dirty)
         self._drag_mode = _DragMode.NONE
         self._preview_rect = None
         self._preview_ellipse = None
@@ -369,6 +398,12 @@ class ViewportWidget(QWidget):
         self._bezier_nodes.clear()
         self._freehand_points.clear()
         self._cut_points.clear()
+        self._fog_stroke_points.clear()
+        self._fog_circle_preview = None
+        self._fog_stroke_before = None
+        self._fog_stroke_dirty = None
+        self._fog_cloud_last_pt = None
+        self._fog_cloud_count = 0
         self.update()
 
     def set_raster(self, raster: np.ndarray, *, fit: bool = True) -> None:
@@ -551,11 +586,130 @@ class ViewportWidget(QWidget):
     def set_fog_mode(self, active: bool) -> None:
         self._fog_mode_active = bool(active)
         self.cancel_active_drawing()
+        self._sync_cursor()
         self.update()
 
     def set_fog_brush_radius(self, radius_px: float) -> None:
         self._fog_brush_radius = max(1.0, float(radius_px))
         if self._fog_mode_active:
+            self._update_cursor_overlay_region()
+
+    def set_fog_overlay(
+        self,
+        mask: np.ndarray | None,
+        *,
+        view_mode: str = "fog_preview",
+        fog_visible: bool = True,
+        dirty_rect: RectI | None = None,
+    ) -> None:
+        """Update the live fog overlay buffer without rebuilding base image mipmaps."""
+        mode_changed = (
+            view_mode != self._fog_view_mode or bool(fog_visible) != self._fog_visible
+        )
+        self._fog_view_mode = str(view_mode)
+        self._fog_visible = bool(fog_visible)
+        if mask is None:
+            self._live_fog_mask = None
+            self._fog_overlay_arr = None
+            self._fog_overlay_qimage = None
+            self.update()
+            return
+
+        h, w = mask.shape
+        shape_changed = (
+            self._live_fog_mask is None
+            or self._live_fog_mask.shape != (h, w)
+            or self._fog_overlay_arr is None
+            or self._fog_overlay_arr.shape != (h, w, 4)
+        )
+        if shape_changed or mode_changed or dirty_rect is None:
+            self._live_fog_mask = np.ascontiguousarray(mask, dtype=np.uint8).copy()
+            self._fog_overlay_arr = render_fog_overlay_rgba(
+                self._live_fog_mask,
+                view_mode=self._fog_view_mode,
+                fog_visible=self._fog_visible,
+                out=self._fog_overlay_arr if not shape_changed else None,
+                roi=None,
+            )
+            self._fog_overlay_qimage = _wrap_rgba_qimage(self._fog_overlay_arr)
+            self.update()
+            return
+
+        # Ultra-fast dirty-rect sync
+        x0 = max(0, dirty_rect.x)
+        y0 = max(0, dirty_rect.y)
+        x1 = min(w, dirty_rect.x2)
+        y1 = min(h, dirty_rect.y2)
+        if x1 > x0 and y1 > y0:
+            self._live_fog_mask[y0:y1, x0:x1] = mask[y0:y1, x0:x1]
+            self._refresh_fog_overlay_roi(RectI(x0, y0, x1 - x0, y1 - y0))
+
+    def _refresh_fog_overlay_roi(self, dirty: RectI) -> None:
+        """Re-render only the dirty canonical region of the fog overlay and repaint it."""
+        if self._live_fog_mask is None or self._fog_overlay_arr is None:
+            return
+        render_fog_overlay_rgba(
+            self._live_fog_mask,
+            view_mode=self._fog_view_mode,
+            fog_visible=self._fog_visible,
+            out=self._fog_overlay_arr,
+            roi=dirty,
+        )
+        dirty_view = self.canonical_rect_to_view(dirty)
+        pad = 10
+        dirty_qrect = QRect(
+            int(math.floor(dirty_view.left())) - pad,
+            int(math.floor(dirty_view.top())) - pad,
+            int(math.ceil(dirty_view.width())) + 2 * pad,
+            int(math.ceil(dirty_view.height())) + 2 * pad,
+        )
+        cur_qrect = self._compute_cursor_overlay_qrect()
+        if cur_qrect is not None:
+            dirty_qrect = dirty_qrect.united(cur_qrect)
+        if self._last_cursor_qrect is not None:
+            dirty_qrect = dirty_qrect.united(self._last_cursor_qrect)
+        self._last_cursor_qrect = cur_qrect
+        self.update(dirty_qrect)
+
+    @staticmethod
+    def _union_rect(a: RectI | None, b: RectI | None) -> RectI | None:
+        if a is None:
+            return b
+        if b is None:
+            return a
+        x0 = min(a.x, b.x)
+        y0 = min(a.y, b.y)
+        x1 = max(a.x2, b.x2)
+        y1 = max(a.y2, b.y2)
+        return RectI(x0, y0, x1 - x0, y1 - y0)
+
+    def _compute_cursor_overlay_qrect(self) -> QRect | None:
+        if not self._fog_mode_active or not self._has_hover:
+            return None
+        if self._tool in {ViewportTool.FOG_BRUSH, ViewportTool.FOG_ERASER, ViewportTool.FOG_CLOUD}:
+            scale = 1.25 if self._tool == ViewportTool.FOG_CLOUD else 1.05
+            vr = max(8.0, self._fog_brush_radius * self._zoom * scale)
+        else:
+            vr = 16.0
+        pad = 44.0  # room for floating tool icon badge + outline halo
+        return QRect(
+            int(math.floor(self._hover_view.x() - vr - pad)),
+            int(math.floor(self._hover_view.y() - vr - pad)),
+            int(math.ceil((vr + pad) * 2.0)),
+            int(math.ceil((vr + pad) * 2.0)),
+        )
+
+    def _update_cursor_overlay_region(self) -> None:
+        cur = self._compute_cursor_overlay_qrect()
+        prev = self._last_cursor_qrect
+        self._last_cursor_qrect = cur
+        if cur is not None and prev is not None:
+            self.update(cur.united(prev))
+        elif cur is not None:
+            self.update(cur)
+        elif prev is not None:
+            self.update(prev)
+        else:
             self.update()
 
     def set_roi(self, roi: RectI | None) -> None:
@@ -730,6 +884,30 @@ class ViewportWidget(QWidget):
                     self._zoom < 1.0,
                 )
                 painter.drawImage(dst_rect, qimg, src_rect)
+                # Real-time zero-latency Fog Mask overlay (clipped strictly to visible region)
+                if (
+                    self._fog_mode_active
+                    and self._fog_visible
+                    and self._fog_view_mode in ("fog_preview", "export_preview")
+                    and self._fog_overlay_qimage is not None
+                ):
+                    fx0 = max(0, int(math.floor(cx_min)))
+                    fy0 = max(0, int(math.floor(cy_min)))
+                    fx1 = min(self._canvas_w, int(math.ceil(cx_max)))
+                    fy1 = min(self._canvas_h, int(math.ceil(cy_max)))
+                    if fx1 > fx0 and fy1 > fy0:
+                        f_src = QRectF(fx0, fy0, fx1 - fx0, fy1 - fy0)
+                        f_dst = QRectF(
+                            self._pan_x + fx0 * self._zoom,
+                            self._pan_y + fy0 * self._zoom,
+                            (fx1 - fx0) * self._zoom,
+                            (fy1 - fy0) * self._zoom,
+                        )
+                        painter.setRenderHint(
+                            QPainter.RenderHint.SmoothPixmapTransform,
+                            self._zoom < 1.0,
+                        )
+                        painter.drawImage(f_dst, self._fog_overlay_qimage, f_src)
                 painter.restore()
 
             if self._zoom >= 8.0:
@@ -739,7 +917,12 @@ class ViewportWidget(QWidget):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(canvas_dest)
 
-        if self._segments or self._drag_mode != _DragMode.NONE or self._has_active_vector_preview():
+        if (
+            self._segments
+            or self._drag_mode != _DragMode.NONE
+            or self._has_active_vector_preview()
+            or self._fog_mode_active
+        ):
             self._paint_segments(painter)
             self._paint_interactive_previews(painter)
         painter.end()
@@ -751,6 +934,9 @@ class ViewportWidget(QWidget):
             or self._bezier_nodes
             or self._freehand_points
             or self._cut_points
+            or self._fog_stroke_points
+            or self._fog_circle_preview is not None
+            or (self._fog_mode_active and self._has_hover)
         )
 
     def _paint_pixel_grid(
@@ -791,12 +977,13 @@ class ViewportWidget(QWidget):
         if self._fog_mode_active:
             if self._drag_mode == _DragMode.DRAW_RECT and self._preview_rect is not None:
                 painter.save()
-                self._paint_high_contrast_box(
-                    painter,
-                    self.canonical_rect_to_view(self._preview_rect),
-                    is_draft=True,
-                    show_handles=False,
-                )
+                rv = self.canonical_rect_to_view(self._preview_rect)
+                painter.setBrush(QColor(246, 250, 255, 165))
+                painter.setPen(QPen(QColor(15, 23, 42, 220), 2.2))
+                painter.drawRect(rv)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QColor("#38bdf8"), 1.6, Qt.PenStyle.DashLine))
+                painter.drawRect(rv)
                 painter.restore()
             return
         painter.save()
@@ -963,16 +1150,27 @@ class ViewportWidget(QWidget):
             cx, cy, rx, ry = self._preview_ellipse
             tl = self.canonical_to_view(cx - rx, cy - ry)
             erect = QRectF(tl.x(), tl.y(), 2.0 * rx * self._zoom, 2.0 * ry * self._zoom)
-            painter.setBrush(QColor(59, 130, 246, 32))
+            fill = QColor(246, 250, 255, 165) if self._fog_mode_active else QColor(59, 130, 246, 32)
+            painter.setBrush(fill)
             painter.setPen(QPen(QColor("#0f1115"), 2.4))
             painter.drawEllipse(erect)
-            painter.setPen(QPen(QColor("#60a5fa"), 1.5, Qt.PenStyle.DashLine))
+            painter.setPen(
+                QPen(
+                    QColor("#38bdf8") if self._fog_mode_active else QColor("#60a5fa"),
+                    1.6,
+                    Qt.PenStyle.DashLine,
+                )
+            )
             painter.drawEllipse(erect)
 
         # 2. Polygon preview
         if self._poly_points:
             vpts = [self.canonical_to_view(x, y) for (x, y) in self._poly_points]
             poly = QPolygonF(vpts)
+            if self._fog_mode_active and len(vpts) >= 3:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(246, 250, 255, 130))
+                painter.drawPolygon(poly)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(QColor("#0f1115"), 2.4))
             painter.drawPolyline(poly)
@@ -1035,11 +1233,19 @@ class ViewportWidget(QWidget):
         if self._freehand_points:
             vpts = [self.canonical_to_view(x, y) for (x, y) in self._freehand_points]
             poly = QPolygonF(vpts)
-            painter.setBrush(QColor(52, 211, 153, 28))
-            painter.setPen(QPen(QColor("#0f1115"), 2.4))
-            painter.drawPolyline(poly)
-            painter.setPen(QPen(QColor("#34d399"), 1.6))
-            painter.drawPolyline(poly)
+            if self._fog_mode_active:
+                painter.setBrush(QColor(246, 250, 255, 150))
+                painter.setPen(QPen(QColor("#0f1115"), 2.4))
+                painter.drawPolygon(poly)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QColor("#38bdf8"), 1.7))
+                painter.drawPolygon(poly)
+            else:
+                painter.setBrush(QColor(52, 211, 153, 28))
+                painter.setPen(QPen(QColor("#0f1115"), 2.4))
+                painter.drawPolyline(poly)
+                painter.setPen(QPen(QColor("#34d399"), 1.6))
+                painter.drawPolyline(poly)
 
         # 5. Cut line preview across selected draft segment
         if self._cut_points:
@@ -1051,49 +1257,97 @@ class ViewportWidget(QWidget):
             painter.setPen(QPen(QColor("#f87171"), 1.8, Qt.PenStyle.DashLine))
             painter.drawPolyline(poly)
 
-        # 6. Fog Mask interactive stroke / circle / live brush-or-cloud cursor preview
-        if self._fog_stroke_points:
-            vpts = [self.canonical_to_view(x, y) for (x, y) in self._fog_stroke_points]
-            poly = QPolygonF(vpts)
-            is_erase = self._tool == ViewportTool.FOG_ERASER
-            stroke_w = max(2.0, self._fog_brush_radius * 2.0 * self._zoom)
-            color = QColor(248, 113, 113, 120) if is_erase else QColor(255, 255, 255, 160)
-            pen = QPen(color, stroke_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
-            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            painter.setPen(pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            if len(vpts) == 1:
-                painter.drawPoint(vpts[0])
-            else:
-                painter.drawPolyline(poly)
-
+        # 6. Fog Mask interactive circle preview & Paint-like real-time cursor + tool icon
         if self._fog_circle_preview is not None:
             cx, cy, r = self._fog_circle_preview
             center = self.canonical_to_view(cx, cy)
             vr = r * self._zoom
-            painter.setPen(QPen(QColor("#38bdf8"), 1.8, Qt.PenStyle.DashLine))
-            painter.setBrush(QColor(255, 255, 255, 90))
+            painter.setBrush(QColor(246, 250, 255, 165))
+            painter.setPen(QPen(QColor(15, 23, 42, 220), 2.4))
+            painter.drawEllipse(center, vr, vr)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor("#38bdf8"), 1.7, Qt.PenStyle.DashLine))
             painter.drawEllipse(center, vr, vr)
 
-        if (
-            self._fog_mode_active
-            and self._has_hover
-            and self._tool
-            in {ViewportTool.FOG_BRUSH, ViewportTool.FOG_ERASER, ViewportTool.FOG_CLOUD}
-        ):
-            vr = max(2.0, self._fog_brush_radius * self._zoom)
-            outline = (
-                QColor("#f87171")
-                if self._tool == ViewportTool.FOG_ERASER
-                else QColor("#38bdf8")
-            )
-            painter.setPen(QPen(QColor(15, 17, 21, 200), 2.4))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawEllipse(self._hover_view, vr, vr)
-            painter.setPen(QPen(outline, 1.4, Qt.PenStyle.DashLine))
-            painter.drawEllipse(self._hover_view, vr, vr)
+        if self._fog_mode_active and self._has_hover and not self._space_held:
+            self._paint_fog_tool_cursor_overlay(painter)
 
         painter.restore()
+
+    def _paint_fog_tool_cursor_overlay(self, painter: QPainter) -> None:
+        """Render exact-scale live footprint (brush/eraser/cloud) + floating tool icon badge."""
+        hv = self._hover_view
+        tool = self._tool
+        is_painting = self._drag_mode in {_DragMode.DRAW_FOG_BRUSH, _DragMode.DRAW_FOG_CLOUD}
+        badge_offset = QPointF(14.0, 14.0)
+
+        if tool in {ViewportTool.FOG_BRUSH, ViewportTool.FOG_ERASER}:
+            vr = max(2.0, self._fog_brush_radius * self._zoom)
+            is_erase = tool == ViewportTool.FOG_ERASER
+            accent = QColor("#f87171") if is_erase else QColor("#38bdf8")
+            # Active tint inside ring while actively brushing or erasing
+            if is_painting:
+                tint = QColor(248, 113, 113, 55) if is_erase else QColor(56, 189, 248, 45)
+                painter.setBrush(tint)
+            else:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(15, 23, 42, 225), 2.6))
+            painter.drawEllipse(hv, vr, vr)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(
+                QPen(
+                    accent,
+                    1.8 if is_painting else 1.4,
+                    Qt.PenStyle.SolidLine if is_painting else Qt.PenStyle.DashLine,
+                )
+            )
+            painter.drawEllipse(hv, vr, vr)
+            # Tuck tool icon cleanly outside bottom-right of ring
+            off = min(56.0, max(12.0, vr * 0.72 + 4.0))
+            badge_offset = QPointF(off, off)
+
+        elif tool == ViewportTool.FOG_CLOUD:
+            vr = max(4.0, self._fog_brush_radius * self._zoom)
+            cloud_path = QPainterPath()
+            for dx_f, dy_f, rs in CLOUD_LOBES:
+                lx = hv.x() + dx_f * vr
+                ly = hv.y() + dy_f * vr
+                lr = max(2.0, rs * vr)
+                cloud_path.addEllipse(QPointF(lx, ly), lr, lr)
+            cloud_path = cloud_path.simplified()
+            painter.setBrush(
+                QColor(246, 250, 255, 110) if is_painting else QColor(246, 250, 255, 45)
+            )
+            painter.setPen(QPen(QColor(15, 23, 42, 220), 2.4))
+            painter.drawPath(cloud_path)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor("#38bdf8"), 1.6, Qt.PenStyle.DashLine))
+            painter.drawPath(cloud_path)
+            off = min(64.0, max(14.0, vr * 0.85 + 6.0))
+            badge_offset = QPointF(off, off * 0.65)
+
+        if tool == ViewportTool.PAN:
+            return
+
+        # Floating crisp circular tool icon badge right beside cursor (Paint-style visual clarity)
+        icon_name = tool.value
+        accent_hex = "#f87171" if tool == ViewportTool.FOG_ERASER else "#38bdf8"
+        pm = make_tool_pixmap(icon_name, size=18, accent_hex=accent_hex)
+        bx = hv.x() + badge_offset.x()
+        by = hv.y() + badge_offset.y()
+        # Keep badge inside widget bounds near edges
+        if bx + 26.0 > self.width():
+            bx = hv.x() - badge_offset.x() - 24.0
+        if by + 26.0 > self.height():
+            by = hv.y() - badge_offset.y() - 24.0
+
+        pill_rect = QRectF(bx, by, 24.0, 24.0)
+        border_col = QColor(accent_hex) if is_painting else QColor("#475569")
+        bg_col = QColor(15, 23, 42, 235) if is_painting else QColor(24, 27, 34, 215)
+        painter.setPen(QPen(border_col, 1.5 if is_painting else 1.1))
+        painter.setBrush(bg_col)
+        painter.drawRoundedRect(pill_rect, 6.0, 6.0)
+        painter.drawPixmap(int(round(bx + 3.0)), int(round(by + 3.0)), pm)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         self.setFocus()
@@ -1145,13 +1399,37 @@ class ViewportWidget(QWidget):
             pt = self._clamped_canonical_point(pos)
             self._fog_stroke_points = [pt]
             self._drag_mode = _DragMode.DRAW_FOG_BRUSH
-            self.update()
+            is_erase = self._tool == ViewportTool.FOG_ERASER
+            if self._live_fog_mask is not None:
+                self._fog_stroke_before = self._live_fog_mask.copy()
+                dirty = stamp_capsule_roi(
+                    self._live_fog_mask, pt, pt, self._fog_brush_radius, erase=is_erase
+                )
+                self._fog_stroke_dirty = dirty
+                if dirty is not None:
+                    self._refresh_fog_overlay_roi(dirty)
+                else:
+                    self._update_cursor_overlay_region()
+            else:
+                self.update()
             event.accept()
             return
 
         if self._tool == ViewportTool.FOG_CLOUD:
             cx, cy = self._clamped_canonical_point(pos)
-            self.fog_cloud_stamped.emit(cx, cy, self._fog_brush_radius)
+            if self._live_fog_mask is not None:
+                self._drag_mode = _DragMode.DRAW_FOG_CLOUD
+                self._fog_stroke_before = self._live_fog_mask.copy()
+                self._fog_cloud_last_pt = (cx, cy)
+                self._fog_cloud_count = 1
+                dirty = stamp_cloud_roi(self._live_fog_mask, cx, cy, self._fog_brush_radius)
+                self._fog_stroke_dirty = dirty
+                if dirty is not None:
+                    self._refresh_fog_overlay_roi(dirty)
+                else:
+                    self._update_cursor_overlay_region()
+            else:
+                self.fog_cloud_stamped.emit(cx, cy, self._fog_brush_radius)
             event.accept()
             return
 
@@ -1282,7 +1560,44 @@ class ViewportWidget(QWidget):
             lx, ly = self._fog_stroke_points[-1]
             if math.hypot(pt[0] - lx, pt[1] - ly) >= 0.5:
                 self._fog_stroke_points.append(pt)
-                self.update()
+                if self._live_fog_mask is not None:
+                    is_erase = self._tool == ViewportTool.FOG_ERASER
+                    dirty = stamp_capsule_roi(
+                        self._live_fog_mask,
+                        (lx, ly),
+                        pt,
+                        self._fog_brush_radius,
+                        erase=is_erase,
+                    )
+                    self._fog_stroke_dirty = self._union_rect(self._fog_stroke_dirty, dirty)
+                    if dirty is not None:
+                        self._refresh_fog_overlay_roi(dirty)
+                    else:
+                        self._update_cursor_overlay_region()
+                else:
+                    self.update()
+            else:
+                self._update_cursor_overlay_region()
+            event.accept()
+            return
+
+        if self._drag_mode == _DragMode.DRAW_FOG_CLOUD and self._live_fog_mask is not None:
+            cx, cy = self._clamped_canonical_point(pos)
+            min_step = max(4.0, self._fog_brush_radius * 0.55)
+            if self._fog_cloud_last_pt is None or (
+                math.hypot(cx - self._fog_cloud_last_pt[0], cy - self._fog_cloud_last_pt[1])
+                >= min_step
+            ):
+                self._fog_cloud_last_pt = (cx, cy)
+                self._fog_cloud_count += 1
+                dirty = stamp_cloud_roi(self._live_fog_mask, cx, cy, self._fog_brush_radius)
+                self._fog_stroke_dirty = self._union_rect(self._fog_stroke_dirty, dirty)
+                if dirty is not None:
+                    self._refresh_fog_overlay_roi(dirty)
+                else:
+                    self._update_cursor_overlay_region()
+            else:
+                self._update_cursor_overlay_region()
             event.accept()
             return
 
@@ -1379,12 +1694,10 @@ class ViewportWidget(QWidget):
             event.accept()
             return
 
-        if self._poly_points or self._bezier_nodes or (
-            self._fog_mode_active
-            and self._tool
-            in {ViewportTool.FOG_BRUSH, ViewportTool.FOG_ERASER, ViewportTool.FOG_CLOUD}
-        ):
+        if self._poly_points or self._bezier_nodes:
             self.update()
+        elif self._fog_mode_active:
+            self._update_cursor_overlay_region()
 
         super().mouseMoveEvent(event)
 
@@ -1400,10 +1713,48 @@ class ViewportWidget(QWidget):
         if mode == _DragMode.DRAW_FOG_BRUSH:
             pts = list(self._fog_stroke_points)
             self._fog_stroke_points.clear()
-            self.update()
-            if pts:
-                self.fog_brush_stroke.emit(
-                    pts, self._fog_brush_radius, self._tool == ViewportTool.FOG_ERASER
+            prev_m = self._fog_stroke_before
+            dirty = self._fog_stroke_dirty
+            self._fog_stroke_before = None
+            self._fog_stroke_dirty = None
+            is_erase = self._tool == ViewportTool.FOG_ERASER
+            if prev_m is not None and self._live_fog_mask is not None:
+                self._update_cursor_overlay_region()
+                self.fog_live_stroke_finished.emit(
+                    prev_m,
+                    self._live_fog_mask.copy(),
+                    "Erase fog mask" if is_erase else "Paint fog mask",
+                    {
+                        "op": "erase_brush" if is_erase else "brush",
+                        "radius_px": float(self._fog_brush_radius),
+                        "point_count": len(pts),
+                    },
+                    dirty,
+                )
+            elif pts:
+                self.update()
+                self.fog_brush_stroke.emit(pts, self._fog_brush_radius, is_erase)
+
+        elif mode == _DragMode.DRAW_FOG_CLOUD:
+            prev_m = self._fog_stroke_before
+            dirty = self._fog_stroke_dirty
+            stamps = self._fog_cloud_count
+            self._fog_stroke_before = None
+            self._fog_stroke_dirty = None
+            self._fog_cloud_last_pt = None
+            self._fog_cloud_count = 0
+            self._update_cursor_overlay_region()
+            if prev_m is not None and self._live_fog_mask is not None:
+                self.fog_live_stroke_finished.emit(
+                    prev_m,
+                    self._live_fog_mask.copy(),
+                    "Stamp fog cloud",
+                    {
+                        "op": "cloud",
+                        "radius_px": float(self._fog_brush_radius),
+                        "count": stamps,
+                    },
+                    dirty,
                 )
 
         elif mode == _DragMode.DRAW_FOG_CIRCLE:
@@ -1538,12 +1889,10 @@ class ViewportWidget(QWidget):
     def leaveEvent(self, event: QEvent) -> None:
         self._has_hover = False
         self.cursor_info.emit(-1, -1, None)
-        if self._poly_points or self._bezier_nodes or (
-            self._fog_mode_active
-            and self._tool
-            in {ViewportTool.FOG_BRUSH, ViewportTool.FOG_ERASER, ViewportTool.FOG_CLOUD}
-        ):
+        if self._poly_points or self._bezier_nodes:
             self.update()
+        elif self._fog_mode_active:
+            self._update_cursor_overlay_region()
         super().leaveEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
@@ -1595,6 +1944,11 @@ class ViewportWidget(QWidget):
             event.accept()
             return
 
+        if self._fog_mode_active and key in {Qt.Key.Key_BracketLeft, Qt.Key.Key_BracketRight}:
+            self.fog_brush_radius_step.emit(-1 if key == Qt.Key.Key_BracketLeft else 1)
+            event.accept()
+            return
+
         tool_key_map = {
             Qt.Key.Key_V: ViewportTool.SELECT,
             Qt.Key.Key_M: ViewportTool.RECT,
@@ -1603,12 +1957,28 @@ class ViewportWidget(QWidget):
             Qt.Key.Key_B: ViewportTool.BEZIER,
             Qt.Key.Key_L: ViewportTool.FREEHAND,
             Qt.Key.Key_C: ViewportTool.CUT,
+            Qt.Key.Key_G: ViewportTool.FOG_BRUSH,
+            Qt.Key.Key_X: ViewportTool.FOG_ERASER,
         }
         if key in tool_key_map and not (
             event.modifiers()
             & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
         ):
-            self.set_tool(tool_key_map[key])
+            target_tool = tool_key_map[key]
+            if self._fog_mode_active and target_tool in {
+                ViewportTool.SELECT,
+                ViewportTool.BEZIER,
+                ViewportTool.CUT,
+            }:
+                super().keyPressEvent(event)
+                return
+            if not self._fog_mode_active and target_tool in {
+                ViewportTool.FOG_BRUSH,
+                ViewportTool.FOG_ERASER,
+            }:
+                super().keyPressEvent(event)
+                return
+            self.set_tool(target_tool)
             event.accept()
             return
 
@@ -1835,6 +2205,8 @@ class ViewportWidget(QWidget):
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
         elif self._space_held or self._tool == ViewportTool.PAN:
             self.setCursor(Qt.CursorShape.OpenHandCursor)
+        elif self._fog_mode_active:
+            self.setCursor(make_precision_crosshair_cursor())
         elif self._tool in {
             ViewportTool.RECT,
             ViewportTool.ELLIPSE,

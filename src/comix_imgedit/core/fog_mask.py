@@ -30,7 +30,7 @@ FOG_HEATMAP_BG_RGBA: tuple[int, int, int, int] = (52, 211, 153, 175)
 FOG_HEATMAP_PROTECTED_RGBA: tuple[int, int, int, int] = (251, 191, 36, 175)
 
 # Relative (dx, dy, r_scale) lobes forming an organic puffy cloud stamp
-_CLOUD_LOBES: tuple[tuple[float, float, float], ...] = (
+CLOUD_LOBES: tuple[tuple[float, float, float], ...] = (
     (0.0, 0.08, 0.62),
     (-0.56, 0.14, 0.44),
     (0.56, 0.14, 0.44),
@@ -39,6 +39,7 @@ _CLOUD_LOBES: tuple[tuple[float, float, float], ...] = (
     (-0.78, 0.24, 0.30),
     (0.78, 0.24, 0.30),
 )
+_CLOUD_LOBES = CLOUD_LOBES
 
 
 def empty_fog_mask(width: int, height: int) -> np.ndarray:
@@ -83,7 +84,7 @@ def _stamp_capsule_inplace(
     p1: tuple[float, float],
     radius_px: float,
     fill_val: int,
-) -> None:
+) -> RectI | None:
     """Rasterize a continuous capsule segment between ``p0`` and ``p1`` at pixel centers."""
     h, w = mask.shape
     r = max(0.5, float(radius_px))
@@ -92,25 +93,75 @@ def _stamp_capsule_inplace(
     dx = x1_f - x0_f
     dy = y1_f - y0_f
     seg_len2 = dx * dx + dy * dy
-    if seg_len2 < 1e-9:
-        _stamp_disk_inplace(mask, x0_f, y0_f, r, fill_val)
-        return
-
     bx0 = max(0, int(math.floor(min(x0_f, x1_f) - r)))
     bx1 = min(w, int(math.ceil(max(x0_f, x1_f) + r)) + 1)
     by0 = max(0, int(math.floor(min(y0_f, y1_f) - r)))
     by1 = min(h, int(math.ceil(max(y0_f, y1_f) + r)) + 1)
     if bx1 <= bx0 or by1 <= by0:
-        return
+        return None
+    if seg_len2 < 1e-9:
+        _stamp_disk_inplace(mask, x0_f, y0_f, r, fill_val)
+        return RectI(bx0, by0, bx1 - bx0, by1 - by0)
 
-    py = (np.arange(by0, by1, dtype=np.float64) + 0.5)[:, None]
-    px = (np.arange(bx0, bx1, dtype=np.float64) + 0.5)[None, :]
-    t = np.clip(((px - x0_f) * dx + (py - y0_f) * dy) / seg_len2, 0.0, 1.0)
-    proj_x = x0_f + t * dx
-    proj_y = y0_f + t * dy
+    py = (np.arange(by0, by1, dtype=np.float32) + np.float32(0.5))[:, None]
+    px = (np.arange(bx0, bx1, dtype=np.float32) + np.float32(0.5))[None, :]
+    dx32 = np.float32(dx)
+    dy32 = np.float32(dy)
+    inv_len2 = np.float32(1.0 / seg_len2)
+    t = np.clip(
+        ((px - np.float32(x0_f)) * dx32 + (py - np.float32(y0_f)) * dy32) * inv_len2,
+        0.0,
+        1.0,
+    )
+    proj_x = np.float32(x0_f) + t * dx32
+    proj_y = np.float32(y0_f) + t * dy32
     dist2 = (px - proj_x) ** 2 + (py - proj_y) ** 2
     sub = mask[by0:by1, bx0:bx1]
-    sub[dist2 <= (r * r)] = np.uint8(fill_val)
+    sub[dist2 <= np.float32(r * r)] = np.uint8(fill_val)
+    return RectI(bx0, by0, bx1 - bx0, by1 - by0)
+
+
+def stamp_capsule_roi(
+    mask: np.ndarray,
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    radius_px: float,
+    *,
+    erase: bool = False,
+) -> RectI | None:
+    """Zero-copy real-time capsule stamp into ``mask``; returns tight dirty canonical RectI."""
+    return _stamp_capsule_inplace(mask, p0, p1, float(radius_px), 0 if erase else 255)
+
+
+def stamp_cloud_roi(
+    mask: np.ndarray,
+    cx: float,
+    cy: float,
+    radius: float,
+    *,
+    erase: bool = False,
+) -> RectI | None:
+    """Zero-copy real-time 7-lobe cloud stamp into ``mask``; returns tight dirty RectI."""
+    h, w = mask.shape
+    r = max(1.0, float(radius))
+    fill_val = 0 if erase else 255
+    for dx_f, dy_f, rs in CLOUD_LOBES:
+        _stamp_disk_inplace(
+            mask,
+            float(cx) + dx_f * r,
+            float(cy) + dy_f * r,
+            max(1.0, rs * r),
+            fill_val,
+        )
+    # Tight outer bound covering all 7 lobes (max reach <= 1.12 * r)
+    reach = r * 1.15 + 1.0
+    x0 = max(0, int(math.floor(cx - reach)))
+    x1 = min(w, int(math.ceil(cx + reach)) + 1)
+    y0 = max(0, int(math.floor(cy - reach)))
+    y1 = min(h, int(math.ceil(cy + reach)) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return RectI(x0, y0, x1 - x0, y1 - y0)
 
 
 def paint_brush_stroke(
@@ -272,79 +323,69 @@ def _chamfer_distance_to_false(binary_true: np.ndarray, max_dist: int) -> np.nda
 
 
 def morph_mask(mask: np.ndarray, delta_px: int) -> np.ndarray:
-    """Expand (``delta_px > 0``) or contract (``delta_px < 0``) a fog mask by ``|delta_px|`` px."""
+    """Fast vectorized expand (``delta_px > 0``) or contract (``delta_px < 0``) by ``|delta_px|``.
+
+    Uses alternating 4-connected and 8-connected pure-NumPy morphological passes
+    (octagon disk approximation) cropped strictly to the active mask bounding box
+    for sub-5ms interactive responsiveness.
+    """
     out = _normalize_binary_mask(mask)
     step = int(delta_px)
     if step == 0:
         return out
     inside = out > 0
-    if step > 0:
-        if not np.any(inside):
-            return out
-        # Dilate: compute distance of background pixels to nearest foreground pixel
-        # Pad with True (outside canvas doesn't dilate inward!)
-        h, w = inside.shape
-        inf = float(step + 3)
-        dist = np.where(inside, 0.0, inf).astype(np.float32)
-        padded = np.pad(dist, 1, constant_values=inf)
-        d_orth = 1.0
-        d_diag = 1.4142135
-        for y in range(1, h + 1):
-            row = padded[y]
-            prev = padded[y - 1]
-            cand = np.minimum(prev[1 : w + 1] + d_orth, prev[0:w] + d_diag)
-            cand = np.minimum(cand, prev[2 : w + 2] + d_diag)
-            np.minimum(row[1 : w + 1], cand, out=row[1 : w + 1])
-            for x in range(1, w + 1):
-                v = row[x - 1] + d_orth
-                if v < row[x]:
-                    row[x] = v
-        for y in range(h, 0, -1):
-            row = padded[y]
-            nxt = padded[y + 1]
-            cand = np.minimum(nxt[1 : w + 1] + d_orth, nxt[0:w] + d_diag)
-            cand = np.minimum(cand, nxt[2 : w + 2] + d_diag)
-            np.minimum(row[1 : w + 1], cand, out=row[1 : w + 1])
-            for x in range(w, 0, -1):
-                v = row[x + 1] + d_orth
-                if v < row[x]:
-                    row[x] = v
-        dilated = padded[1 : h + 1, 1 : w + 1] <= float(step) + 0.05
-        return np.where(dilated, np.uint8(255), np.uint8(0)).astype(np.uint8)
-
-    # Contract (erode): keep foreground pixels whose distance to background > |step|
-    radius = -step
     if not np.any(inside):
         return out
-    # Pad with True on canvas edges so subjects touching canvas borders aren't eroded inward
+
     h, w = inside.shape
-    inf = float(radius + 3)
-    padded_in = np.pad(inside, 1, constant_values=True)
-    dist_p = np.where(padded_in, inf, 0.0).astype(np.float32)
-    d_orth = 1.0
-    d_diag = 1.4142135
-    for y in range(1, h + 1):
-        row = dist_p[y]
-        prev = dist_p[y - 1]
-        cand = np.minimum(prev[1 : w + 1] + d_orth, prev[0:w] + d_diag)
-        cand = np.minimum(cand, prev[2 : w + 2] + d_diag)
-        np.minimum(row[1 : w + 1], cand, out=row[1 : w + 1])
-        for x in range(1, w + 1):
-            v = row[x - 1] + d_orth
-            if v < row[x]:
-                row[x] = v
-    for y in range(h, 0, -1):
-        row = dist_p[y]
-        nxt = dist_p[y + 1]
-        cand = np.minimum(nxt[1 : w + 1] + d_orth, nxt[0:w] + d_diag)
-        cand = np.minimum(cand, nxt[2 : w + 2] + d_diag)
-        np.minimum(row[1 : w + 1], cand, out=row[1 : w + 1])
-        for x in range(w, 0, -1):
-            v = row[x + 1] + d_orth
-            if v < row[x]:
-                row[x] = v
-    eroded = dist_p[1 : h + 1, 1 : w + 1] > float(radius) + 0.05
-    return np.where(eroded, np.uint8(255), np.uint8(0)).astype(np.uint8)
+    ys, xs = np.nonzero(inside)
+    rad = abs(step)
+    pad_margin = rad + 2
+    y0 = max(0, int(ys.min()) - pad_margin)
+    y1 = min(h, int(ys.max()) + 1 + pad_margin)
+    x0 = max(0, int(xs.min()) - pad_margin)
+    x1 = min(w, int(xs.max()) + 1 + pad_margin)
+    sub = inside[y0:y1, x0:x1].copy()
+
+    if step > 0:
+        for i in range(rad):
+            p = np.pad(sub, 1, mode="constant", constant_values=False)
+            nxt = p[1:-1, 1:-1] | p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
+            if i % 2 == 1:
+                nxt |= p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:]
+            sub = nxt
+    else:
+        # Preserve pixels touching outer canvas borders while eroding internal mask boundaries
+        pad_top = y0 == 0
+        pad_bot = y1 == h
+        pad_left = x0 == 0
+        pad_right = x1 == w
+        for i in range(rad):
+            sh, sw = sub.shape
+            p = np.zeros((sh + 2, sw + 2), dtype=bool)
+            p[1:-1, 1:-1] = sub
+            if pad_top:
+                p[0, 1:-1] = sub[0, :]
+            if pad_bot:
+                p[-1, 1:-1] = sub[-1, :]
+            if pad_left:
+                p[1:-1, 0] = sub[:, 0]
+            if pad_right:
+                p[1:-1, -1] = sub[:, -1]
+            p[0, 0] = pad_top and pad_left and sub[0, 0]
+            p[0, -1] = pad_top and pad_right and sub[0, -1]
+            p[-1, 0] = pad_bot and pad_left and sub[-1, 0]
+            p[-1, -1] = pad_bot and pad_right and sub[-1, -1]
+            nxt = p[1:-1, 1:-1] & p[:-2, 1:-1] & p[2:, 1:-1] & p[1:-1, :-2] & p[1:-1, 2:]
+            if i % 2 == 1:
+                nxt &= p[:-2, :-2] & p[:-2, 2:] & p[2:, :-2] & p[2:, 2:]
+            sub = nxt
+            if not np.any(sub):
+                break
+
+    res = np.zeros((h, w), dtype=np.uint8)
+    res[y0:y1, x0:x1] = np.where(sub, np.uint8(255), np.uint8(0))
+    return res
 
 
 def auto_segment_subject(
@@ -672,6 +713,86 @@ def render_fog_preview(
     )
     out[border] = np.array([56, 189, 248, 255], dtype=np.uint8)
     return out
+
+
+_OVERLAY_VEIL_RGBA = np.array([246, 250, 255, 200], dtype=np.uint8)
+_OVERLAY_BORDER_RGBA = np.array([56, 189, 248, 255], dtype=np.uint8)
+
+
+def render_fog_overlay_rgba(
+    mask: np.ndarray,
+    *,
+    view_mode: str = "fog_preview",
+    fog_visible: bool = True,
+    out: np.ndarray | None = None,
+    roi: RectI | None = None,
+) -> np.ndarray:
+    """Fast ROI-aware RGBA8 fog overlay buffer for real-time viewport compositing.
+
+    Writes transparent ``(0,0,0,0)`` outside the mask and frosted veil + cyan border
+    (``fog_preview``) or solid opaque white (``export_preview``) inside the mask.
+    When ``out`` and ``roi`` are provided, updates only ``roi`` expanded by 1 px in place
+    (sub-millisecond per brush move).
+    """
+    h, w = mask.shape
+    if out is None or out.shape != (h, w, 4) or out.dtype != np.uint8:
+        buf = np.zeros((h, w, 4), dtype=np.uint8)
+        roi = None
+    else:
+        buf = out
+
+    if not fog_visible or view_mode in ("original", "reconstructed"):
+        if roi is None:
+            buf.fill(0)
+        else:
+            x0 = max(0, roi.x - 1)
+            y0 = max(0, roi.y - 1)
+            x1 = min(w, roi.x2 + 1)
+            y1 = min(h, roi.y2 + 1)
+            if x1 > x0 and y1 > y0:
+                buf[y0:y1, x0:x1].fill(0)
+        return buf
+
+    if roi is None:
+        x0, y0, x1, y1 = 0, 0, w, h
+    else:
+        x0 = max(0, roi.x - 1)
+        y0 = max(0, roi.y - 1)
+        x1 = min(w, roi.x2 + 1)
+        y1 = min(h, roi.y2 + 1)
+        if x1 <= x0 or y1 <= y0:
+            return buf
+
+    sub_buf = buf[y0:y1, x0:x1]
+    sub_mask = mask[y0:y1, x0:x1] > 0
+    sub_buf.fill(0)
+
+    if not np.any(sub_mask):
+        return buf
+
+    if view_mode == "export_preview":
+        sub_buf[sub_mask] = OPAQUE_WHITE_RGBA
+        return buf
+
+    # Default fog_preview: frosted translucent white + 1-px icy-cyan contour
+    sub_buf[sub_mask] = _OVERLAY_VEIL_RGBA
+    # Read 1-px neighborhood from full mask so ROI edges never get false borders
+    ny0 = max(0, y0 - 1)
+    ny1 = min(h, y1 + 1)
+    nx0 = max(0, x0 - 1)
+    nx1 = min(w, x1 + 1)
+    nh = y1 - y0
+    nw = x1 - x0
+    pad = np.zeros((nh + 2, nw + 2), dtype=bool)
+    pad[
+        1 - (y0 - ny0) : 1 + nh + (ny1 - y1),
+        1 - (x0 - nx0) : 1 + nw + (nx1 - x1),
+    ] = mask[ny0:ny1, nx0:nx1] > 0
+    border = sub_mask & ~(
+        pad[:-2, 1:-1] & pad[2:, 1:-1] & pad[1:-1, :-2] & pad[1:-1, 2:]
+    )
+    sub_buf[border] = _OVERLAY_BORDER_RGBA
+    return buf
 
 
 def compute_fog_reimport_stats(

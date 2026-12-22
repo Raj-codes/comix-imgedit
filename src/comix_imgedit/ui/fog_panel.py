@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from comix_imgedit.contracts import FogReimportStats
+from comix_imgedit.ui.tool_icons import make_tool_icon
 
 
 class FogPanelWidget(QWidget):
@@ -92,7 +93,7 @@ class FogPanelWidget(QWidget):
         self.brush_size_spin.valueChanged.connect(self._on_size_spin_changed)
         self.brush_size_slider.valueChanged.connect(self._on_size_slider_changed)
 
-        self.stats_label = QLabel("Protected: 0 px (0.0%)")
+        self.stats_label = QLabel("Protected: 0 px (0.0%) · [ / ] resize")
         self.stats_label.setStyleSheet("color: #cbd5e1; font-size: 11px; font-weight: 500;")
         size_layout.addWidget(self.stats_label)
         root.addWidget(size_box)
@@ -114,7 +115,11 @@ class FogPanelWidget(QWidget):
         self.morph_step_spin.setValue(4)
         self.morph_step_spin.setSuffix(" px")
         self.expand_btn = QPushButton("Expand +")
+        self.expand_btn.setIcon(make_tool_icon("expand", size=14))
+        self.expand_btn.setIconSize(QSize(14, 14))
         self.contract_btn = QPushButton("Contract −")
+        self.contract_btn.setIcon(make_tool_icon("contract", size=14))
+        self.contract_btn.setIconSize(QSize(14, 14))
         self.expand_btn.clicked.connect(
             lambda: self.morph_requested.emit(int(self.morph_step_spin.value()))
         )
@@ -129,6 +134,8 @@ class FogPanelWidget(QWidget):
         auto_row = QHBoxLayout()
         auto_row.setSpacing(6)
         self.auto_mask_btn = QPushButton("Auto-mask subject")
+        self.auto_mask_btn.setIcon(make_tool_icon("auto_mask", size=14))
+        self.auto_mask_btn.setIconSize(QSize(14, 14))
         self.auto_mask_btn.setToolTip(
             "Offline border-contrast subject heuristic (no cloud/model downloads). "
             "Refine fine hair or translucent edges manually with Brush & Eraser."
@@ -140,6 +147,8 @@ class FogPanelWidget(QWidget):
         self.sensitivity_spin.setSuffix("%")
         self.sensitivity_spin.setToolTip("Auto-mask sensitivity (higher = larger subject)")
         self.clear_mask_btn = QPushButton("Clear")
+        self.clear_mask_btn.setIcon(make_tool_icon("clear", size=14))
+        self.clear_mask_btn.setIconSize(QSize(14, 14))
         self.clear_mask_btn.clicked.connect(self.clear_mask_requested.emit)
         auto_row.addWidget(self.auto_mask_btn, stretch=1)
         auto_row.addWidget(self.sensitivity_spin)
@@ -316,7 +325,7 @@ class FogPanelWidget(QWidget):
         blend_radius_px: int,
     ) -> None:
         pct = (100.0 * protected_px / total_px) if total_px > 0 else 0.0
-        self.stats_label.setText(f"Protected: {protected_px:,} px ({pct:.1f}%)")
+        self.stats_label.setText(f"Protected: {protected_px:,} px ({pct:.1f}%) · [ / ] resize")
         if has_edited_bg:
             self.bg_status_chip.setText("Edited BG loaded")
             self.bg_status_chip.setStyleSheet(

@@ -14,6 +14,7 @@ from comix_imgedit.core.compositor import (
     extract_patch,
 )
 from comix_imgedit.core.fog_mask import (
+    CLOUD_LOBES,
     OPAQUE_WHITE_RGBA,
     apply_circle_mask,
     apply_cloud_stamp,
@@ -27,7 +28,10 @@ from comix_imgedit.core.fog_mask import (
     paint_brush_stroke,
     reconstruct_with_fog_protection,
     render_fog_export,
+    render_fog_overlay_rgba,
     render_fog_preview,
+    stamp_capsule_roi,
+    stamp_cloud_roi,
 )
 from comix_imgedit.core.generators import (
     BSP_ALGORITHM_VERSION,
@@ -75,6 +79,7 @@ from comix_imgedit.core.rasterizer import (
 
 __all__ = [
     "BSP_ALGORITHM_VERSION",
+    "CLOUD_LOBES",
     "Engine",
     "GRID_ALGORITHM_VERSION",
     "HEATMAP_INSIDE_RGBA",
@@ -122,10 +127,13 @@ __all__ = [
     "reconstruct_with_fog_protection",
     "rect_edge_snap_targets",
     "render_fog_export",
+    "render_fog_overlay_rgba",
     "render_fog_preview",
     "snap_drag_rect",
     "snap_point_floor",
     "split_mask_by_cut_line",
+    "stamp_capsule_roi",
+    "stamp_cloud_roi",
     "tight_bbox_from_mask",
     "validate_ownership_coverage",
     "validate_rect",

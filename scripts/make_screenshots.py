@@ -277,9 +277,16 @@ def generate_screenshots(out_dir: Path) -> list[Path]:
             fwin.apply_fog_shape("ellipse", {"cx": 480.0, "cy": 470.0, "rx": 225.0, "ry": 265.0})
             fwin.apply_fog_shape("cloud", {"cx": 465.0, "cy": 870.0, "radius": 245.0})
             fwin.apply_fog_shape("cloud", {"cx": 270.0, "cy": 580.0, "radius": 135.0})
+            # Show live on-canvas Brush ring + floating Paintbrush icon badge
+            fwin.viewport._hover_view = fwin.viewport.canonical_to_view(640.0, 610.0)
+            fwin.viewport._has_hover = True
+            fwin.viewport.set_fog_brush_radius(48.0)
+            fwin.fog_panel.brush_size_spin.setValue(48)
         else:
             fwin.apply_fog_shape("ellipse", {"cx": 480.0, "cy": 350.0, "rx": 180.0, "ry": 210.0})
             fwin.apply_fog_shape("cloud", {"cx": 480.0, "cy": 540.0, "radius": 150.0})
+            fwin.viewport._hover_view = fwin.viewport.canonical_to_view(620.0, 420.0)
+            fwin.viewport._has_hover = True
         app.processEvents()
 
         shot5 = out_dir / "fog_mask.png"

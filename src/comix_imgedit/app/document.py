@@ -238,11 +238,11 @@ class ReplaceSegmentCommand:
 
 @dataclass(frozen=True)
 class FogMaskEditCommand:
-    """Undoable fog mask edit storing zlib-compressed binary masks (zero raw RGBA copies)."""
+    """Fast undoable fog mask delta storing only the cropped changed bounding box."""
 
-    shape: tuple[int, int]
-    prev_mask_z: bytes
-    new_mask_z: bytes
+    rect: RectI
+    prev_crop_z: bytes
+    new_crop_z: bytes
     label: str = "Edit fog mask"
 
     @property
@@ -250,16 +250,22 @@ class FogMaskEditCommand:
         return self.label
 
     def execute(self, doc: DocumentController) -> RectI | None:
-        raw = zlib.decompress(self.new_mask_z)
-        doc.fog_mask = np.frombuffer(raw, dtype=np.uint8).reshape(self.shape).copy()
+        mask = doc.ensure_fog_mask()
+        r = self.rect
+        raw = zlib.decompress(self.new_crop_z)
+        crop = np.frombuffer(raw, dtype=np.uint8).reshape((r.h, r.w))
+        mask[r.y : r.y2, r.x : r.x2] = crop
         doc._sync_fog_manifest_mask()
-        return doc.canvas_rect()
+        return r
 
     def undo(self, doc: DocumentController) -> RectI | None:
-        raw = zlib.decompress(self.prev_mask_z)
-        doc.fog_mask = np.frombuffer(raw, dtype=np.uint8).reshape(self.shape).copy()
+        mask = doc.ensure_fog_mask()
+        r = self.rect
+        raw = zlib.decompress(self.prev_crop_z)
+        crop = np.frombuffer(raw, dtype=np.uint8).reshape((r.h, r.w))
+        mask[r.y : r.y2, r.x : r.x2] = crop
         doc._sync_fog_manifest_mask()
-        return doc.canvas_rect()
+        return r
 
 
 @dataclass(frozen=True)
@@ -1924,10 +1930,16 @@ class DocumentController:
         self.manifest.fog_mask.view_mode = str(self.fog_view_mode)
 
     def _sync_fog_manifest_mask(self) -> None:
-        if self.manifest is None or self.project_dir is None or self.fog_mask is None:
+        """Update in-memory fog manifest stats without blocking interactive painting on PNG I/O."""
+        if self.manifest is None or self.fog_mask is None:
             return
-        self._persist_fog_mask_to_disk(self.project_dir)
-        self.persist_manifest()
+        if self.manifest.fog_mask is None:
+            self.manifest.fog_mask = FogMaskSpec()
+        self.manifest.fog_mask.area_px = int(np.count_nonzero(self.fog_mask > 0))
+        self.manifest.fog_mask.enabled = bool(self.fog_visible)
+        self.manifest.fog_mask.blend_enabled = bool(self.fog_blend_enabled)
+        self.manifest.fog_mask.blend_radius_px = int(self.fog_blend_radius_px)
+        self.manifest.fog_mask.view_mode = str(self.fog_view_mode)
 
     def _apply_fog_bg_ref(self, ref: ContentRef | None) -> None:
         assert self.manifest is not None and self.project_dir is not None
@@ -1948,14 +1960,38 @@ class DocumentController:
         *,
         label: str,
         operation: dict[str, object] | None = None,
+        prev_override: np.ndarray | None = None,
+        dirty_hint: RectI | None = None,
     ) -> np.ndarray:
-        prev = self.ensure_fog_mask()
-        if np.array_equal(prev, new_mask):
-            return prev
+        prev = prev_override if prev_override is not None else self.ensure_fog_mask()
+        if dirty_hint is not None:
+            h, w = prev.shape
+            x0 = max(0, dirty_hint.x)
+            y0 = max(0, dirty_hint.y)
+            x1 = min(w, dirty_hint.x2)
+            y1 = min(h, dirty_hint.y2)
+            if x1 <= x0 or y1 <= y0:
+                return self.ensure_fog_mask()
+            prev_sub = prev[y0:y1, x0:x1]
+            new_sub = new_mask[y0:y1, x0:x1]
+            if np.array_equal(prev_sub, new_sub):
+                return self.ensure_fog_mask()
+            diff_rect = RectI(x0, y0, x1 - x0, y1 - y0)
+        else:
+            diff = prev != new_mask
+            if not np.any(diff):
+                return self.ensure_fog_mask()
+            ys, xs = np.nonzero(diff)
+            y0, y1 = int(ys.min()), int(ys.max()) + 1
+            x0, x1 = int(xs.min()), int(xs.max()) + 1
+            diff_rect = RectI(x0, y0, x1 - x0, y1 - y0)
+            prev_sub = prev[y0:y1, x0:x1]
+            new_sub = new_mask[y0:y1, x0:x1]
+
         cmd = FogMaskEditCommand(
-            shape=(int(prev.shape[0]), int(prev.shape[1])),
-            prev_mask_z=zlib.compress(np.ascontiguousarray(prev, dtype=np.uint8).tobytes(), 3),
-            new_mask_z=zlib.compress(np.ascontiguousarray(new_mask, dtype=np.uint8).tobytes(), 3),
+            rect=diff_rect,
+            prev_crop_z=zlib.compress(np.ascontiguousarray(prev_sub, dtype=np.uint8).tobytes(), 1),
+            new_crop_z=zlib.compress(np.ascontiguousarray(new_sub, dtype=np.uint8).tobytes(), 1),
             label=label,
         )
         self.undo_stack.push_and_execute(cmd, self)
@@ -1965,7 +2001,26 @@ class DocumentController:
             and self.manifest.fog_mask is not None
         ):
             self.manifest.fog_mask.operations.append(operation)
-            self.persist_manifest()
+        assert self.fog_mask is not None
+        return self.fog_mask
+
+    def commit_fog_mask_direct(
+        self,
+        prev_mask: np.ndarray,
+        new_mask: np.ndarray,
+        *,
+        label: str,
+        operation: dict[str, object] | None = None,
+        dirty_hint: RectI | None = None,
+    ) -> np.ndarray:
+        """Commit an already-painted real-time fog mask stroke with sub-ms cropped undo delta."""
+        return self._commit_fog_mask_change(
+            new_mask,
+            label=label,
+            operation=operation,
+            prev_override=prev_mask,
+            dirty_hint=dirty_hint,
+        )
         assert self.fog_mask is not None
         return self.fog_mask
 
@@ -2147,6 +2202,16 @@ class DocumentController:
             blend_enabled=self.fog_blend_enabled,
             blend_radius_px=self.fog_blend_radius_px,
         )
+
+    def get_fog_underlay_raster(self) -> np.ndarray:
+        """Return the base/reconstructed image underneath the real-time fog overlay."""
+        self._require_open()
+        assert self.base_raster is not None
+        if self.fog_view_mode == "original" or self.fog_edited_bg is None:
+            return self.base_raster.data
+        if self.fog_view_mode == "export_preview" and self.fog_visible:
+            return self.fog_edited_bg
+        return self.get_fog_reconstructed_raster()
 
     def get_fog_display_raster(self) -> np.ndarray:
         """Return viewport display buffer for the active fog view mode & visibility."""

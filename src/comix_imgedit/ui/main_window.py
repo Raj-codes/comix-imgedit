@@ -7,7 +7,17 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QObject,
+    QRunnable,
+    QSettings,
+    QSize,
+    Qt,
+    QThreadPool,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import (
     QDesktopServices,
     QDragEnterEvent,
@@ -51,6 +61,7 @@ from comix_imgedit.ui.dialogs import BatchSummaryDialog, ReconstructionDialog
 from comix_imgedit.ui.fog_panel import FogPanelWidget, FogReimportDialog
 from comix_imgedit.ui.inspector import InspectorWidget
 from comix_imgedit.ui.replace_review import ReplaceReviewDialog
+from comix_imgedit.ui.tool_icons import make_tool_icon
 from comix_imgedit.ui.viewport import SUPPORTED_DROP_EXTS, ViewportTool, ViewportWidget
 
 DEFAULT_OUTPUT_DIR = Path(r"B:\Graphics\Krita\comix-edit")
@@ -432,6 +443,8 @@ class MainWindow(QMainWindow):
         self.mode_group.setExclusive(True)
         self.mode_segments_btn = QPushButton("Segments")
         self.mode_segments_btn.setObjectName("modeSegmentsBtn")
+        self.mode_segments_btn.setIcon(make_tool_icon("mode_segments", size=16))
+        self.mode_segments_btn.setIconSize(QSize(16, 16))
         self.mode_segments_btn.setCheckable(True)
         self.mode_segments_btn.setChecked(True)
         self.mode_segments_btn.setToolTip(
@@ -439,6 +452,8 @@ class MainWindow(QMainWindow):
         )
         self.mode_fog_btn = QPushButton("Fog Mask")
         self.mode_fog_btn.setObjectName("modeFogBtn")
+        self.mode_fog_btn.setIcon(make_tool_icon("fog_cloud", size=16))
+        self.mode_fog_btn.setIconSize(QSize(16, 16))
         self.mode_fog_btn.setCheckable(True)
         self.mode_fog_btn.setToolTip(
             "Non-destructive Foreground Protection / Fog Masking for background editing."
@@ -532,7 +547,7 @@ class MainWindow(QMainWindow):
         # Left tool rail (stacked: 0 = Segment tools, 1 = Fog Mask tools)
         rail_container = QFrame()
         rail_container.setObjectName("leftToolRail")
-        rail_container.setFixedWidth(116)
+        rail_container.setFixedWidth(134)
         rail_outer = QVBoxLayout(rail_container)
         rail_outer.setContentsMargins(0, 0, 0, 0)
         rail_outer.setSpacing(0)
@@ -575,6 +590,8 @@ class MainWindow(QMainWindow):
 
         for tool_enum, t_btn in self._tool_button_map.items():
             t_btn.setCheckable(True)
+            t_btn.setIcon(make_tool_icon(tool_enum.value, size=16))
+            t_btn.setIconSize(QSize(16, 16))
             self.tool_group.addButton(t_btn)
             t_btn.clicked.connect(lambda _checked=False, te=tool_enum: self.set_active_tool(te))
 
@@ -648,6 +665,9 @@ class MainWindow(QMainWindow):
 
         for tool_enum, f_btn in self._fog_tool_button_map.items():
             f_btn.setCheckable(True)
+            accent = "#f87171" if tool_enum == ViewportTool.FOG_ERASER else "#38bdf8"
+            f_btn.setIcon(make_tool_icon(tool_enum.value, size=16, accent_hex=accent))
+            f_btn.setIconSize(QSize(16, 16))
             self.fog_tool_group.addButton(f_btn)
             f_btn.clicked.connect(lambda _checked=False, te=tool_enum: self.set_active_tool(te))
             fog_rail_layout.addWidget(f_btn)
@@ -705,8 +725,10 @@ class MainWindow(QMainWindow):
         self.viewport.shape_drawn.connect(self._on_viewport_shape_drawn)
         self.viewport.cut_drawn.connect(self._on_viewport_cut_drawn)
         self.viewport.fog_brush_stroke.connect(self._on_viewport_fog_brush_stroke)
+        self.viewport.fog_live_stroke_finished.connect(self._on_viewport_fog_live_stroke_finished)
         self.viewport.fog_cloud_stamped.connect(self._on_viewport_fog_cloud_stamped)
         self.viewport.fog_circle_drawn.connect(self._on_viewport_fog_circle_drawn)
+        self.viewport.fog_brush_radius_step.connect(self._on_fog_brush_radius_step)
         self.viewport.segment_selected.connect(self._on_segment_selected)
         self.viewport.file_dropped.connect(self.handle_dropped_file)
         self.viewport.file_dropped_on_segment.connect(self._on_file_dropped_on_segment)
@@ -846,7 +868,7 @@ class MainWindow(QMainWindow):
                     )
                 else:
                     self.controller.ensure_fog_mask()
-                    self._refresh_fog_display(fit=False)
+                    self._refresh_fog_display(fit=False, underlay_changed=True)
             elif self.controller.composite_raster is not None:
                 self.viewport.set_raster(self.controller.composite_raster, fit=False)
         self._sync_fog_panel_ui()
@@ -916,7 +938,7 @@ class MainWindow(QMainWindow):
         self.fog_panel.set_document_open(True)
         if self._workspace_mode == "fog":
             self.controller.ensure_fog_mask()
-            self.viewport.set_raster(self.controller.get_fog_display_raster(), fit=True)
+            self._refresh_fog_display(fit=True, underlay_changed=True)
         else:
             self.viewport.set_raster(self.controller.composite_raster, fit=True)
         self._sync_segments_ui()
@@ -955,7 +977,8 @@ class MainWindow(QMainWindow):
         self.inspector.set_document_open(True)
         self.fog_panel.set_document_open(self.controller.base_raster is not None)
         if self._workspace_mode == "fog" and self.controller.base_raster is not None:
-            self.viewport.set_raster(self.controller.get_fog_display_raster(), fit=True)
+            self.controller.ensure_fog_mask()
+            self._refresh_fog_display(fit=True, underlay_changed=True)
         else:
             self.viewport.set_raster(self.controller.composite_raster, fit=True)
         self._sync_segments_ui()
@@ -1349,7 +1372,11 @@ class MainWindow(QMainWindow):
         self.dismiss_error()
         dirty = self.controller.undo()
         if self._workspace_mode == "fog" and self.controller.base_raster is not None:
-            self._refresh_fog_display(fit=False)
+            self._refresh_fog_display(
+                fit=False,
+                underlay_changed=(self.controller.fog_edited_bg is not None or dirty is None),
+                dirty_rect=dirty,
+            )
         elif dirty is not None and self.controller.composite_raster is not None:
             self.viewport.update_region(dirty, self.controller.composite_raster)
         self._sync_segments_ui()
@@ -1364,7 +1391,11 @@ class MainWindow(QMainWindow):
         self.dismiss_error()
         dirty = self.controller.redo()
         if self._workspace_mode == "fog" and self.controller.base_raster is not None:
-            self._refresh_fog_display(fit=False)
+            self._refresh_fog_display(
+                fit=False,
+                underlay_changed=(self.controller.fog_edited_bg is not None or dirty is None),
+                dirty_rect=dirty,
+            )
         elif dirty is not None and self.controller.composite_raster is not None:
             self.viewport.update_region(dirty, self.controller.composite_raster)
         self._sync_segments_ui()
@@ -1679,6 +1710,37 @@ class MainWindow(QMainWindow):
     ) -> None:
         self.apply_fog_brush(points, radius_px, erase=erase)
 
+    def _on_viewport_fog_live_stroke_finished(
+        self,
+        prev_mask: np.ndarray,
+        new_mask: np.ndarray,
+        label: str,
+        operation: dict[str, Any],
+        dirty_rect: RectI | None,
+    ) -> None:
+        """Commit an already-rendered live stroke with zero mipmap rebuild and zero lag."""
+        if not self.controller.is_open or self.controller.base_raster is None:
+            return
+        self.dismiss_error()
+        self.controller.commit_fog_mask_direct(
+            prev_mask,
+            new_mask,
+            label=label,
+            operation=operation,
+            dirty_hint=dirty_rect,
+        )
+        # If an edited background is loaded, update ONLY the dirty rect of the underlay
+        if self.controller.fog_edited_bg is not None and dirty_rect is not None:
+            self.viewport.update_region(dirty_rect, self.controller.get_fog_underlay_raster())
+        self._sync_fog_panel_ui()
+        self._refresh_action_states()
+
+    def _on_fog_brush_radius_step(self, direction: int) -> None:
+        cur = int(self.fog_panel.brush_size_spin.value())
+        step = 1 if cur < 10 else (4 if cur < 50 else 10)
+        nxt = max(1, min(250, cur + (step if direction > 0 else -step)))
+        self.fog_panel.brush_size_spin.setValue(nxt)
+
     def _on_viewport_fog_cloud_stamped(self, cx: float, cy: float, radius_px: float) -> None:
         self.apply_fog_shape("cloud", {"cx": cx, "cy": cy, "radius": radius_px})
 
@@ -1718,12 +1780,38 @@ class MainWindow(QMainWindow):
             blend_radius_px=self.controller.fog_blend_radius_px,
         )
 
-    def _refresh_fog_display(self, *, fit: bool = False) -> None:
+    def _refresh_fog_display(
+        self,
+        *,
+        fit: bool = False,
+        underlay_changed: bool = False,
+        dirty_rect: RectI | None = None,
+    ) -> None:
         if not self.controller.is_open or self.controller.base_raster is None:
             return
+        mask = self.controller.ensure_fog_mask()
         if self._workspace_mode == "fog":
-            disp = self.controller.get_fog_display_raster()
-            self.viewport.set_raster(disp, fit=fit)
+            need_full_underlay = (
+                fit
+                or underlay_changed
+                or not self.viewport.has_raster
+                or self.viewport.canvas_size != (mask.shape[1], mask.shape[0])
+            )
+            if need_full_underlay:
+                self.viewport.set_raster(self.controller.get_fog_underlay_raster(), fit=fit)
+            elif self.controller.fog_edited_bg is not None:
+                if dirty_rect is not None:
+                    self.viewport.update_region(
+                        dirty_rect, self.controller.get_fog_underlay_raster()
+                    )
+                else:
+                    self.viewport.set_raster(self.controller.get_fog_underlay_raster(), fit=False)
+            self.viewport.set_fog_overlay(
+                mask,
+                view_mode=self.controller.fog_view_mode,
+                fog_visible=self.controller.fog_visible,
+                dirty_rect=dirty_rect if not need_full_underlay else None,
+            )
         self._sync_fog_panel_ui()
         self._refresh_action_states()
 
@@ -1806,7 +1894,10 @@ class MainWindow(QMainWindow):
         if not self.controller.is_open or self.controller.base_raster is None:
             return
         self.controller.set_fog_visible(visible)
-        self._refresh_fog_display(fit=False)
+        self._refresh_fog_display(
+            fit=False,
+            underlay_changed=(self.controller.fog_edited_bg is not None),
+        )
 
     def _on_fog_view_mode_changed(self, view_mode: str) -> None:
         if not self.controller.is_open or self.controller.base_raster is None:
@@ -1816,13 +1907,19 @@ class MainWindow(QMainWindow):
         except ComixError as err:
             self.show_comix_error(err)
             return
-        self._refresh_fog_display(fit=False)
+        self._refresh_fog_display(
+            fit=False,
+            underlay_changed=(self.controller.fog_edited_bg is not None),
+        )
 
     def _on_fog_boundary_mode_changed(self, enabled: bool, radius_px: int) -> None:
         if not self.controller.is_open or self.controller.base_raster is None:
             return
         self.controller.set_fog_blending(enabled, radius_px)
-        self._refresh_fog_display(fit=False)
+        self._refresh_fog_display(
+            fit=False,
+            underlay_changed=(self.controller.fog_edited_bg is not None),
+        )
 
     def _fog_default_stem(self) -> str:
         if (
@@ -1938,7 +2035,7 @@ class MainWindow(QMainWindow):
             except ComixError as exc:
                 self.show_comix_error(exc)
                 return
-            self._refresh_fog_display(fit=False)
+            self._refresh_fog_display(fit=False, underlay_changed=True)
             self.toast.show_toast(
                 f"Applied edited background from {src.name} "
                 f"({stats.changed_background_px:,} bg px updated; "
