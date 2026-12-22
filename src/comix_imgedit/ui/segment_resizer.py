@@ -1,0 +1,886 @@
+"""Dedicated Segment Resizer tab widget integrated with Comix Fix segmentation."""
+
+from __future__ import annotations
+
+import math
+import os
+from pathlib import Path
+
+import numpy as np
+from PySide6.QtCore import QRectF, QSize, Qt, Signal
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QDragEnterEvent,
+    QDropEvent,
+    QImage,
+    QPainter,
+    QPaintEvent,
+    QPen,
+    QPixmap,
+)
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from comix_imgedit.contracts import (
+    CanonicalRaster,
+    ComixError,
+    ErrorCode,
+    SegmentKind,
+    SegmentRecord,
+)
+from comix_imgedit.core.resizer import (
+    MAX_RESIZE_DIM,
+    CropAnchor,
+    ResamplingMethod,
+    ResizeFitMode,
+    ResizeResult,
+    resize_rgba8,
+)
+from comix_imgedit.ui.tool_icons import make_tool_icon
+from comix_imgedit.ui.viewport import SUPPORTED_DROP_EXTS
+
+
+def _make_checker_brush(tile_px: int = 10) -> QBrush:
+    pm = QPixmap(tile_px * 2, tile_px * 2)
+    pm.fill(QColor("#1e2026"))
+    p = QPainter(pm)
+    p.fillRect(0, 0, tile_px, tile_px, QColor("#2a2d35"))
+    p.fillRect(tile_px, tile_px, tile_px, tile_px, QColor("#2a2d35"))
+    p.end()
+    return QBrush(pm)
+
+
+def _rgba_to_qimage_copy(arr: np.ndarray) -> QImage:
+    c = np.ascontiguousarray(arr, dtype=np.uint8)
+    h, w = c.shape[:2]
+    return QImage(c.data, w, h, int(c.strides[0]), QImage.Format.Format_RGBA8888).copy()
+
+
+def _apply_mask_preview_overlay(
+    resized: np.ndarray,
+    seg: SegmentRecord,
+    seg_mask: np.ndarray | None,
+) -> np.ndarray:
+    """Visually dim pixels outside a non-rect segment's clipping mask + draw cyan contour."""
+    if seg_mask is None or seg.kind == SegmentKind.RECT:
+        return resized
+    h, w = resized.shape[:2]
+    er = seg.export_rect
+    bb = seg.bbox
+    if (w, h) != (er.w, er.h):
+        return resized
+    full_m = np.zeros((er.h, er.w), dtype=bool)
+    ox = bb.x - er.x
+    oy = bb.y - er.y
+    if seg_mask.shape == (bb.h, bb.w):
+        full_m[oy : oy + bb.h, ox : ox + bb.w] = seg_mask > 0
+    elif seg_mask.shape == (er.h, er.w):
+        full_m[...] = seg_mask > 0
+    else:
+        return resized
+
+    out = resized.copy()
+    outside = ~full_m
+    # Dim outside-mask pixels heavily so the clipping boundary is crystal clear
+    out[outside, :3] = (out[outside, :3].astype(np.uint16) // 4).astype(np.uint8)
+    out[outside, 3] = np.minimum(out[outside, 3], np.uint8(140))
+
+    # Crisp 1-px cyan contour around kept interior
+    pad = np.pad(full_m, 1, constant_values=False)
+    border = full_m & ~(pad[:-2, 1:-1] & pad[2:, 1:-1] & pad[1:-1, :-2] & pad[1:-1, 2:])
+    out[border] = np.array([56, 189, 248, 255], dtype=np.uint8)
+    return out
+
+
+class _ResizerPreviewCanvas(QWidget):
+    """High-contrast preview canvas with checkerboard backing and drag-and-drop import."""
+
+    file_dropped = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.setMinimumSize(420, 320)
+        self._checker = _make_checker_brush(10)
+        self._orig_qimg: QImage | None = None
+        self._resized_qimg: QImage | None = None
+        self._orig_label = ""
+        self._resized_label = ""
+        self._side_by_side = False
+        self._nearest_display = False
+
+    def set_images(
+        self,
+        orig: np.ndarray | None,
+        resized: np.ndarray | None,
+        *,
+        orig_label: str = "",
+        resized_label: str = "",
+        nearest_display: bool = False,
+    ) -> None:
+        self._orig_qimg = _rgba_to_qimage_copy(orig) if orig is not None else None
+        self._resized_qimg = _rgba_to_qimage_copy(resized) if resized is not None else None
+        self._orig_label = orig_label
+        self._resized_label = resized_label
+        self._nearest_display = bool(nearest_display)
+        self.update()
+
+    def set_side_by_side(self, enabled: bool) -> None:
+        self._side_by_side = bool(enabled)
+        self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        p = QPainter(self)
+        p.fillRect(event.rect(), QColor("#14161a"))
+
+        if self._resized_qimg is None:
+            # Empty dropzone hint
+            card = QRectF(
+                max(24.0, (self.width() - 420.0) * 0.5),
+                max(24.0, (self.height() - 180.0) * 0.5),
+                min(420.0, self.width() - 48.0),
+                min(180.0, self.height() - 48.0),
+            )
+            p.setPen(QPen(QColor("#383d48"), 2.0, Qt.PenStyle.DashLine))
+            p.setBrush(QColor("#1c1f25"))
+            p.drawRoundedRect(card, 10.0, 10.0)
+            p.setPen(QColor("#cbd5e1"))
+            p.drawText(
+                card,
+                Qt.AlignmentFlag.AlignCenter,
+                "Drop an external PNG / JPEG here\nor click 'Import External Image…' on the right.",
+            )
+            p.end()
+            return
+
+        pad = 22.0
+        if self._side_by_side and self._orig_qimg is not None:
+            gap = 16.0
+            pane_w = max(80.0, (self.width() - 2.0 * pad - gap) * 0.5)
+            pane_h = max(80.0, self.height() - 2.0 * pad - 24.0)
+            left_box = QRectF(pad, pad + 20.0, pane_w, pane_h)
+            right_box = QRectF(pad + pane_w + gap, pad + 20.0, pane_w, pane_h)
+            self._paint_pane(p, left_box, self._orig_qimg, self._orig_label, smooth=True)
+            self._paint_pane(
+                p,
+                right_box,
+                self._resized_qimg,
+                self._resized_label,
+                smooth=not self._nearest_display,
+            )
+        else:
+            box = QRectF(
+                pad,
+                pad + 20.0,
+                self.width() - 2.0 * pad,
+                self.height() - 2.0 * pad - 24.0,
+            )
+            self._paint_pane(
+                p,
+                box,
+                self._resized_qimg,
+                self._resized_label,
+                smooth=not self._nearest_display,
+            )
+        p.end()
+
+    def _paint_pane(
+        self,
+        p: QPainter,
+        bounds: QRectF,
+        img: QImage,
+        caption: str,
+        *,
+        smooth: bool,
+    ) -> None:
+        iw = max(1, img.width())
+        ih = max(1, img.height())
+        scale = min(bounds.width() / iw, bounds.height() / ih)
+        # Avoid upscaling huge images beyond 16x; allow small segments to fill nicely
+        scale = min(scale, 16.0)
+        dw = max(1.0, iw * scale)
+        dh = max(1.0, ih * scale)
+        dx = bounds.left() + (bounds.width() - dw) * 0.5
+        dy = bounds.top() + (bounds.height() - dh) * 0.5
+        dest = QRectF(math.floor(dx), math.floor(dy), math.ceil(dw), math.ceil(dh))
+
+        # Caption above box
+        cap_rect = QRectF(bounds.left(), bounds.top() - 20.0, bounds.width(), 18.0)
+        p.setPen(QColor("#94a3b8"))
+        p.drawText(cap_rect, Qt.AlignmentFlag.AlignCenter, caption)
+
+        # Checkerboard + image + crisp frame
+        p.fillRect(dest, self._checker)
+        p.save()
+        p.setRenderHint(
+            QPainter.RenderHint.SmoothPixmapTransform,
+            bool(smooth and scale < 1.0),
+        )
+        p.drawImage(dest, img)
+        p.restore()
+
+        p.setPen(QPen(QColor("#4b5563"), 1.2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(dest)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        mime = event.mimeData()
+        if mime.hasUrls():
+            for url in mime.urls():
+                if url.isLocalFile():
+                    _, ext = os.path.splitext(url.toLocalFile().lower())
+                    if ext in SUPPORTED_DROP_EXTS:
+                        event.acceptProposedAction()
+                        return
+        event.ignore()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        mime = event.mimeData()
+        if mime.hasUrls():
+            for url in mime.urls():
+                if url.isLocalFile():
+                    local = url.toLocalFile()
+                    _, ext = os.path.splitext(local.lower())
+                    if ext in SUPPORTED_DROP_EXTS:
+                        event.acceptProposedAction()
+                        self.file_dropped.emit(local)
+                        return
+        event.ignore()
+
+
+class SegmentResizerWidget(QWidget):
+    """Segment Resizer tab: import external image, resize to manual/segment size, save/apply."""
+
+    import_image_requested = Signal()
+    file_dropped = Signal(str)
+    save_resized_requested = Signal()
+    replace_segment_requested = Signal(str)
+    segment_choice_changed = Signal(str)
+    resize_error = Signal(object)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+
+        self._source_raster: CanonicalRaster | None = None
+        self._source_path: Path | None = None
+        self._last_result: ResizeResult | None = None
+
+        self._segments: list[SegmentRecord] = []
+        self._masks: dict[str, np.ndarray] = {}
+        self._target_seg_id: str | None = None
+        self._syncing = False
+
+        root = QHBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # Left/center preview column
+        left_col = QVBoxLayout()
+        left_col.setContentsMargins(12, 10, 12, 10)
+        left_col.setSpacing(8)
+
+        # Preview top controls bar
+        pbar = QHBoxLayout()
+        pbar.setSpacing(8)
+
+        self.view_group = QButtonGroup(self)
+        self.view_group.setExclusive(True)
+        self.view_resized_btn = QPushButton("Resized Output")
+        self.view_compare_btn = QPushButton("Original | Resized")
+        self.view_resized_btn.setCheckable(True)
+        self.view_compare_btn.setCheckable(True)
+        self.view_resized_btn.setChecked(True)
+        self.view_group.addButton(self.view_resized_btn)
+        self.view_group.addButton(self.view_compare_btn)
+        self.view_resized_btn.clicked.connect(lambda: self._on_compare_toggled(False))
+        self.view_compare_btn.clicked.connect(lambda: self._on_compare_toggled(True))
+        pbar.addWidget(self.view_resized_btn)
+        pbar.addWidget(self.view_compare_btn)
+
+        self.mask_preview_check = QCheckBox("Preview segment mask")
+        self.mask_preview_check.setChecked(True)
+        self.mask_preview_check.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        self.mask_preview_check.toggled.connect(lambda _c: self._recompute_preview())
+        pbar.addWidget(self.mask_preview_check)
+
+        pbar.addStretch(1)
+
+        self.summary_badge = QLabel("No external image imported")
+        self.summary_badge.setStyleSheet(
+            "background: #202228; color: #93c5fd; border: 1px solid #30343e; "
+            "border-radius: 4px; padding: 3px 10px; font-size: 11px; font-weight: 600;"
+        )
+        pbar.addWidget(self.summary_badge)
+        left_col.addLayout(pbar)
+
+        self.preview_canvas = _ResizerPreviewCanvas()
+        self.preview_canvas.file_dropped.connect(self.file_dropped.emit)
+        left_col.addWidget(self.preview_canvas, stretch=1)
+
+        left_wrap = QWidget()
+        left_wrap.setLayout(left_col)
+        root.addWidget(left_wrap, stretch=1)
+
+        # Right controls pane (matches Inspector / Fog Panel dark card style)
+        right_frame = QFrame()
+        right_frame.setObjectName("rightInspectorPane")
+        right_frame.setMinimumWidth(346)
+        right_frame.setMaximumWidth(382)
+        rc = QVBoxLayout(right_frame)
+        rc.setContentsMargins(12, 10, 12, 10)
+        rc.setSpacing(8)
+
+        hdr_row = QHBoxLayout()
+        hdr = QLabel("SEGMENT RESIZER")
+        hdr.setStyleSheet(
+            "color: #93c5fd; font-size: 11px; font-weight: 700; letter-spacing: 0.6px;"
+        )
+        hdr_row.addWidget(hdr)
+        hdr_row.addStretch(1)
+        self.match_chip = QLabel("Standalone")
+        self.match_chip.setStyleSheet(
+            "background: #242730; color: #9ca3af; border: 1px solid #383c47; "
+            "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 600;"
+        )
+        hdr_row.addWidget(self.match_chip)
+        rc.addLayout(hdr_row)
+
+        # 1. External Source card
+        src_card = self._make_card("resizerSourceBox")
+        sl = QVBoxLayout(src_card)
+        sl.setContentsMargins(10, 8, 10, 8)
+        sl.setSpacing(6)
+
+        src_hdr = QLabel("EXTERNAL IMAGE")
+        src_hdr.setStyleSheet("color: #9ca3af; font-size: 10px; font-weight: 700;")
+        sl.addWidget(src_hdr)
+
+        self.import_btn = QPushButton("Import External Image…")
+        self.import_btn.setIcon(make_tool_icon("mode_resizer", size=15))
+        self.import_btn.setIconSize(QSize(15, 15))
+        self.import_btn.clicked.connect(self.import_image_requested.emit)
+        sl.addWidget(self.import_btn)
+
+        self.source_info_label = QLabel("Original: — (drop PNG/JPEG or click Import)")
+        self.source_info_label.setWordWrap(True)
+        self.source_info_label.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        sl.addWidget(self.source_info_label)
+        rc.addWidget(src_card)
+
+        # 2. Target Dimensions & Segment Sync card
+        dim_card = self._make_card("resizerDimBox")
+        dl = QVBoxLayout(dim_card)
+        dl.setContentsMargins(10, 8, 10, 8)
+        dl.setSpacing(6)
+
+        dim_hdr = QLabel("TARGET DIMENSIONS (PX)")
+        dim_hdr.setStyleSheet("color: #9ca3af; font-size: 10px; font-weight: 700;")
+        dl.addWidget(dim_hdr)
+
+        self.segment_combo = QComboBox()
+        self.segment_combo.setStyleSheet(
+            "QComboBox { background: #17191d; color: #f3f4f6; border: 1px solid #343842; "
+            "border-radius: 4px; padding: 4px 8px; font-size: 12px; }"
+            "QComboBox QAbstractItemView { background: #1c1f26; color: #f3f4f6; "
+            "selection-background-color: #2563eb; }"
+        )
+        self.segment_combo.currentIndexChanged.connect(self._on_segment_combo_changed)
+        dl.addWidget(self.segment_combo)
+
+        seg_btn_row = QHBoxLayout()
+        seg_btn_row.setSpacing(6)
+        self.match_segment_btn = QPushButton("Match selected segment")
+        self.match_segment_btn.clicked.connect(self.match_target_segment_dimensions)
+        self.auto_match_check = QCheckBox("Auto-sync")
+        self.auto_match_check.setChecked(True)
+        self.auto_match_check.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        self.auto_match_check.setToolTip(
+            "Automatically adopt the selected segment's exact width × height."
+        )
+        self.auto_match_check.toggled.connect(self._on_auto_match_toggled)
+        seg_btn_row.addWidget(self.match_segment_btn, stretch=1)
+        seg_btn_row.addWidget(self.auto_match_check)
+        dl.addLayout(seg_btn_row)
+
+        wh_row = QHBoxLayout()
+        wh_row.setSpacing(6)
+        w_lbl = QLabel("W:")
+        w_lbl.setStyleSheet("color: #9ca3af; font-weight: 700;")
+        self.width_spin = QSpinBox()
+        self.width_spin.setRange(1, MAX_RESIZE_DIM)
+        self.width_spin.setValue(512)
+        self.width_spin.setSuffix(" px")
+        h_lbl = QLabel("H:")
+        h_lbl.setStyleSheet("color: #9ca3af; font-weight: 700;")
+        self.height_spin = QSpinBox()
+        self.height_spin.setRange(1, MAX_RESIZE_DIM)
+        self.height_spin.setValue(512)
+        self.height_spin.setSuffix(" px")
+        wh_row.addWidget(w_lbl)
+        wh_row.addWidget(self.width_spin, stretch=1)
+        wh_row.addWidget(h_lbl)
+        wh_row.addWidget(self.height_spin, stretch=1)
+        dl.addLayout(wh_row)
+
+        lock_row = QHBoxLayout()
+        self.lock_aspect_check = QCheckBox("Lock original aspect ratio (manual)")
+        self.lock_aspect_check.setChecked(False)
+        self.lock_aspect_check.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        lock_row.addWidget(self.lock_aspect_check)
+        lock_row.addStretch(1)
+        dl.addLayout(lock_row)
+
+        self.width_spin.valueChanged.connect(self._on_width_changed)
+        self.height_spin.valueChanged.connect(self._on_height_changed)
+        rc.addWidget(dim_card)
+
+        # 3. Aspect-Ratio Handling & Resampling card
+        opt_card = self._make_card("resizerOptBox")
+        ol = QVBoxLayout(opt_card)
+        ol.setContentsMargins(10, 8, 10, 8)
+        ol.setSpacing(6)
+
+        ar_hdr = QLabel("ASPECT-RATIO HANDLING")
+        ar_hdr.setStyleSheet("color: #9ca3af; font-size: 10px; font-weight: 700;")
+        ol.addWidget(ar_hdr)
+
+        self.fit_mode_group = QButtonGroup(self)
+        self.fit_mode_group.setExclusive(True)
+        fit_row = QHBoxLayout()
+        fit_row.setSpacing(5)
+        self.mode_fit_btn = QPushButton("Fit")
+        self.mode_fill_btn = QPushButton("Fill / Crop")
+        self.mode_stretch_btn = QPushButton("Stretch")
+        self.mode_fit_btn.setToolTip("Contain entire image inside target bounds (letterbox pad).")
+        self.mode_fill_btn.setToolTip("Uniformly cover target bounds and crop overflow cleanly.")
+        self.mode_stretch_btn.setToolTip("Scale width and height independently to exact target.")
+        for btn, mode in (
+            (self.mode_fit_btn, ResizeFitMode.FIT),
+            (self.mode_fill_btn, ResizeFitMode.FILL),
+            (self.mode_stretch_btn, ResizeFitMode.STRETCH),
+        ):
+            btn.setCheckable(True)
+            self.fit_mode_group.addButton(btn)
+            btn.clicked.connect(lambda _c=False, m=mode: self.set_fit_mode(m))
+            fit_row.addWidget(btn, stretch=1)
+        self.mode_fill_btn.setChecked(True)
+        self._fit_mode: ResizeFitMode = ResizeFitMode.FILL
+        ol.addLayout(fit_row)
+
+        combo_style = (
+            "QComboBox { background: #17191d; color: #f3f4f6; border: 1px solid #343842; "
+            "border-radius: 4px; padding: 4px 8px; font-size: 12px; }"
+            "QComboBox QAbstractItemView { background: #1c1f26; color: #f3f4f6; "
+            "selection-background-color: #2563eb; }"
+        )
+
+        anc_row = QHBoxLayout()
+        anc_lbl = QLabel("Align / Crop:")
+        anc_lbl.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        self.anchor_combo = QComboBox()
+        self.anchor_combo.setStyleSheet(combo_style)
+        for label, val in (
+            ("Center", CropAnchor.CENTER),
+            ("Top", CropAnchor.TOP),
+            ("Bottom", CropAnchor.BOTTOM),
+            ("Left", CropAnchor.LEFT),
+            ("Right", CropAnchor.RIGHT),
+        ):
+            self.anchor_combo.addItem(label, val.value)
+        self.anchor_combo.currentIndexChanged.connect(lambda _i: self._recompute_preview())
+        anc_row.addWidget(anc_lbl)
+        anc_row.addWidget(self.anchor_combo, stretch=1)
+        ol.addLayout(anc_row)
+
+        pad_row = QHBoxLayout()
+        pad_lbl = QLabel("Fit padding:")
+        pad_lbl.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        self.pad_combo = QComboBox()
+        self.pad_combo.setStyleSheet(combo_style)
+        self.pad_combo.addItem("Transparent (0,0,0,0)", (0, 0, 0, 0))
+        self.pad_combo.addItem("Opaque White", (255, 255, 255, 255))
+        self.pad_combo.addItem("Opaque Black", (0, 0, 0, 255))
+        self.pad_combo.currentIndexChanged.connect(lambda _i: self._recompute_preview())
+        pad_row.addWidget(pad_lbl)
+        pad_row.addWidget(self.pad_combo, stretch=1)
+        ol.addLayout(pad_row)
+
+        res_row = QHBoxLayout()
+        res_lbl = QLabel("Resampling:")
+        res_lbl.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        self.resampling_combo = QComboBox()
+        self.resampling_combo.setStyleSheet(combo_style)
+        for label, val in (
+            ("Lanczos (High quality)", ResamplingMethod.LANCZOS),
+            ("Bicubic (Smooth)", ResamplingMethod.BICUBIC),
+            ("Bilinear (Fast)", ResamplingMethod.BILINEAR),
+            ("Nearest (Pixel-exact)", ResamplingMethod.NEAREST),
+            ("Box (Area)", ResamplingMethod.BOX),
+        ):
+            self.resampling_combo.addItem(label, val.value)
+        self.resampling_combo.currentIndexChanged.connect(lambda _i: self._recompute_preview())
+        res_row.addWidget(res_lbl)
+        res_row.addWidget(self.resampling_combo, stretch=1)
+        ol.addLayout(res_row)
+        rc.addWidget(opt_card)
+
+        # 4. Output & Replace Actions card
+        act_card = self._make_card("resizerActBox")
+        al = QVBoxLayout(act_card)
+        al.setContentsMargins(10, 8, 10, 8)
+        al.setSpacing(6)
+
+        act_hdr = QLabel("EXPORT OR APPLY TO COMPOSITION")
+        act_hdr.setStyleSheet("color: #9ca3af; font-size: 10px; font-weight: 700;")
+        al.addWidget(act_hdr)
+
+        self.save_png_btn = QPushButton("Save Resized PNG…")
+        self.save_png_btn.clicked.connect(self.save_resized_requested.emit)
+        al.addWidget(self.save_png_btn)
+
+        self.replace_seg_btn = QPushButton("Replace Selected Segment")
+        self.replace_seg_btn.setStyleSheet(
+            "QPushButton { background: #1d4ed8; color: #ffffff; border-color: #3b82f6; }"
+            "QPushButton:hover:enabled { background: #1e40af; }"
+            "QPushButton:disabled { background: #212329; color: #636875; border-color: #2b2e36; }"
+        )
+        self.replace_seg_btn.clicked.connect(self._on_replace_clicked)
+        al.addWidget(self.replace_seg_btn)
+
+        self.return_after_replace_check = QCheckBox("Switch to Segments tab after replace")
+        self.return_after_replace_check.setChecked(True)
+        self.return_after_replace_check.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        al.addWidget(self.return_after_replace_check)
+
+        note = QLabel(
+            "Replacing preserves exact coordinates, shape, clipping mask, orientation, and layer "
+            "z-order (undoable with Ctrl+Z)."
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #7c8596; font-size: 10px;")
+        al.addWidget(note)
+        rc.addWidget(act_card)
+
+        rc.addStretch(1)
+        root.addWidget(right_frame)
+
+        self._update_controls_state()
+
+    @staticmethod
+    def _make_card(obj_name: str) -> QFrame:
+        box = QFrame()
+        box.setObjectName(obj_name)
+        box.setStyleSheet(
+            f"QFrame#{obj_name} {{ background: #202228; border: 1px solid #30343e; "
+            f"border-radius: 6px; }}"
+        )
+        return box
+
+    # --- Public state properties & programmatic API ---
+
+    @property
+    def source_raster(self) -> CanonicalRaster | None:
+        return self._source_raster
+
+    @property
+    def source_path(self) -> Path | None:
+        return self._source_path
+
+    @property
+    def last_result(self) -> ResizeResult | None:
+        return self._last_result
+
+    @property
+    def target_segment_id(self) -> str | None:
+        return self._target_seg_id
+
+    @property
+    def fit_mode(self) -> ResizeFitMode:
+        return self._fit_mode
+
+    @property
+    def resampling_method(self) -> ResamplingMethod:
+        return ResamplingMethod(str(self.resampling_combo.currentData() or "lanczos"))
+
+    @property
+    def crop_anchor(self) -> CropAnchor:
+        return CropAnchor(str(self.anchor_combo.currentData() or "center"))
+
+    def set_source_image(self, raster: CanonicalRaster, path: Path | str) -> None:
+        """Load decoded external canonical RGBA8 image into the resizer."""
+        self._source_raster = raster
+        self._source_path = Path(path)
+        ratio = raster.width / max(1.0, float(raster.height))
+        icc_tag = " · ICC" if raster.icc_profile else ""
+        self.source_info_label.setText(
+            f"<b>{self._source_path.name}</b><br>"
+            f"Original: {raster.width}×{raster.height} px (AR {ratio:.2f}:1){icc_tag}"
+        )
+        # If no segment is synced, default target dimensions to source size
+        if self._get_target_segment() is None or not self.auto_match_check.isChecked():
+            self._syncing = True
+            try:
+                self.width_spin.setValue(min(MAX_RESIZE_DIM, raster.width))
+                self.height_spin.setValue(min(MAX_RESIZE_DIM, raster.height))
+            finally:
+                self._syncing = False
+        self._recompute_preview()
+
+    def sync_segments(
+        self,
+        segments: list[SegmentRecord],
+        selected_id: str | None,
+        masks: dict[str, np.ndarray] | None = None,
+    ) -> None:
+        """Synchronize available segments from the active project without losing user edits."""
+        self._segments = list(segments)
+        self._masks = dict(masks) if masks is not None else {}
+
+        self._syncing = True
+        try:
+            self.segment_combo.clear()
+            if not self._segments:
+                self.segment_combo.addItem("No segments in project (manual resize)", "")
+                self._target_seg_id = None
+            else:
+                self.segment_combo.addItem("— Manual dimensions (no segment) —", "")
+                sel_idx = 0
+                for idx, seg in enumerate(self._segments, start=1):
+                    er = seg.export_rect
+                    kind_s = seg.kind.value if isinstance(seg.kind, SegmentKind) else str(seg.kind)
+                    label = f"{seg.id} · {seg.name} ({er.w}×{er.h} · {kind_s})"
+                    self.segment_combo.addItem(label, seg.id)
+                    if selected_id and seg.id == selected_id:
+                        sel_idx = idx
+                self.segment_combo.setCurrentIndex(sel_idx)
+                self._target_seg_id = selected_id if sel_idx > 0 else None
+
+            seg = self._get_target_segment()
+            if seg is not None and self.auto_match_check.isChecked():
+                self.width_spin.setValue(seg.export_rect.w)
+                self.height_spin.setValue(seg.export_rect.h)
+        finally:
+            self._syncing = False
+
+        self._recompute_preview()
+
+    def set_fit_mode(self, mode: ResizeFitMode | str) -> None:
+        m = ResizeFitMode(mode)
+        self._fit_mode = m
+        self.mode_fit_btn.setChecked(m == ResizeFitMode.FIT)
+        self.mode_fill_btn.setChecked(m == ResizeFitMode.FILL)
+        self.mode_stretch_btn.setChecked(m == ResizeFitMode.STRETCH)
+        self._update_controls_state()
+        self._recompute_preview()
+
+    def set_resampling_method(self, method: ResamplingMethod | str) -> None:
+        val = ResamplingMethod(method).value
+        idx = self.resampling_combo.findData(val)
+        if idx >= 0:
+            self.resampling_combo.setCurrentIndex(idx)
+
+    def set_crop_anchor(self, anchor: CropAnchor | str) -> None:
+        val = CropAnchor(anchor).value
+        idx = self.anchor_combo.findData(val)
+        if idx >= 0:
+            self.anchor_combo.setCurrentIndex(idx)
+
+    def match_target_segment_dimensions(self) -> bool:
+        """Snap target width & height to the exact export_rect of the chosen segment."""
+        seg = self._get_target_segment()
+        if seg is None:
+            return False
+        self._syncing = True
+        try:
+            self.width_spin.setValue(seg.export_rect.w)
+            self.height_spin.setValue(seg.export_rect.h)
+        finally:
+            self._syncing = False
+        self._recompute_preview()
+        return True
+
+    def _get_target_segment(self) -> SegmentRecord | None:
+        if not self._target_seg_id:
+            return None
+        for seg in self._segments:
+            if seg.id == self._target_seg_id:
+                return seg
+        return None
+
+    # --- Internal callbacks ---
+
+    def _on_compare_toggled(self, side_by_side: bool) -> None:
+        self.view_resized_btn.setChecked(not side_by_side)
+        self.view_compare_btn.setChecked(side_by_side)
+        self.preview_canvas.set_side_by_side(side_by_side)
+
+    def _on_segment_combo_changed(self, _index: int) -> None:
+        if self._syncing:
+            return
+        seg_id = str(self.segment_combo.currentData() or "")
+        self._target_seg_id = seg_id or None
+        if self._target_seg_id:
+            self.segment_choice_changed.emit(self._target_seg_id)
+            if self.auto_match_check.isChecked():
+                self.match_target_segment_dimensions()
+                return
+        self._recompute_preview()
+
+    def _on_auto_match_toggled(self, checked: bool) -> None:
+        if checked and not self._syncing:
+            self.match_target_segment_dimensions()
+
+    def _on_width_changed(self, val: int) -> None:
+        if self._syncing:
+            return
+        if self.lock_aspect_check.isChecked() and self._source_raster is not None:
+            ratio = self._source_raster.height / max(1.0, float(self._source_raster.width))
+            new_h = max(1, min(MAX_RESIZE_DIM, int(round(val * ratio))))
+            self._syncing = True
+            try:
+                self.height_spin.setValue(new_h)
+            finally:
+                self._syncing = False
+        self._recompute_preview()
+
+    def _on_height_changed(self, val: int) -> None:
+        if self._syncing:
+            return
+        if self.lock_aspect_check.isChecked() and self._source_raster is not None:
+            ratio = self._source_raster.width / max(1.0, float(self._source_raster.height))
+            new_w = max(1, min(MAX_RESIZE_DIM, int(round(val * ratio))))
+            self._syncing = True
+            try:
+                self.width_spin.setValue(new_w)
+            finally:
+                self._syncing = False
+        self._recompute_preview()
+
+    def _on_replace_clicked(self) -> None:
+        seg = self._get_target_segment()
+        if seg is None:
+            self.resize_error.emit(
+                ComixError(
+                    ErrorCode.E_UNKNOWN_ID,
+                    "Select a segment in the project before replacing.",
+                )
+            )
+            return
+        if self._last_result is None:
+            self.resize_error.emit(
+                ComixError(
+                    ErrorCode.E_CORRUPT_FILE,
+                    "Import an external image before replacing the segment.",
+                )
+            )
+            return
+        er = seg.export_rect
+        if (self._last_result.target_width, self._last_result.target_height) != (er.w, er.h):
+            self.resize_error.emit(
+                ComixError(
+                    ErrorCode.E_SIZE_MISMATCH,
+                    f"Resized image is {self._last_result.target_width}×"
+                    f"{self._last_result.target_height} px; segment {seg.id} expects "
+                    f"{er.w}×{er.h} px. Click 'Match selected segment' first.",
+                )
+            )
+            return
+        self.replace_segment_requested.emit(seg.id)
+
+    def _update_controls_state(self) -> None:
+        seg = self._get_target_segment()
+        has_src = self._source_raster is not None
+        tw = int(self.width_spin.value())
+        th = int(self.height_spin.value())
+
+        self.match_segment_btn.setEnabled(seg is not None)
+        self.anchor_combo.setEnabled(self._fit_mode != ResizeFitMode.STRETCH)
+        self.pad_combo.setEnabled(self._fit_mode == ResizeFitMode.FIT)
+        self.save_png_btn.setEnabled(has_src and self._last_result is not None)
+        self.replace_seg_btn.setEnabled(
+            has_src and self._last_result is not None and seg is not None
+        )
+        self.mask_preview_check.setEnabled(seg is not None and seg.kind != SegmentKind.RECT)
+
+        if seg is None:
+            self.match_chip.setText("Standalone")
+            self.match_chip.setStyleSheet(
+                "background: #242730; color: #9ca3af; border: 1px solid #383c47; "
+                "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 600;"
+            )
+        elif (tw, th) == (seg.export_rect.w, seg.export_rect.h):
+            self.match_chip.setText(f"Matches {seg.id}")
+            self.match_chip.setStyleSheet(
+                "background: #112e26; color: #6ee7b7; border: 1px solid #1e5c4a; "
+                "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 600;"
+            )
+        else:
+            self.match_chip.setText(f"≠ {seg.id} ({seg.export_rect.w}×{seg.export_rect.h})")
+            self.match_chip.setStyleSheet(
+                "background: #3a2610; color: #fcd34d; border: 1px solid #92400e; "
+                "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 600;"
+            )
+
+    def _recompute_preview(self) -> None:
+        if self._source_raster is None:
+            self._last_result = None
+            self.preview_canvas.set_images(None, None)
+            self.summary_badge.setText("No external image imported")
+            self._update_controls_state()
+            return
+
+        tw = int(self.width_spin.value())
+        th = int(self.height_spin.value())
+        pad_rgba = self.pad_combo.currentData() or (0, 0, 0, 0)
+        try:
+            res = resize_rgba8(
+                self._source_raster.data,
+                tw,
+                th,
+                fit_mode=self._fit_mode,
+                resampling=self.resampling_method,
+                anchor=self.crop_anchor,
+                pad_rgba=pad_rgba,
+            )
+        except ComixError as err:
+            self._last_result = None
+            self.resize_error.emit(err)
+            self._update_controls_state()
+            return
+
+        self._last_result = res
+        disp = res.raster
+        seg = self._get_target_segment()
+        if seg is not None and self.mask_preview_check.isChecked():
+            disp = _apply_mask_preview_overlay(disp, seg, self._masks.get(seg.id))
+
+        mode_names = {
+            ResizeFitMode.FIT: "Fit",
+            ResizeFitMode.FILL: "Fill/Crop",
+            ResizeFitMode.STRETCH: "Stretch",
+        }
+        res_name = self.resampling_method.value.capitalize()
+        self.summary_badge.setText(
+            f"Original: {res.source_width}×{res.source_height} px  →  "
+            f"Target: {res.target_width}×{res.target_height} px "
+            f"({mode_names[res.fit_mode]} · {res_name})"
+        )
+        self.preview_canvas.set_images(
+            self._source_raster.data,
+            disp,
+            orig_label=f"Original ({res.source_width}×{res.source_height} px)",
+            resized_label=f"Resized ({res.target_width}×{res.target_height} px)",
+            nearest_display=(self.resampling_method == ResamplingMethod.NEAREST),
+        )
+        self._update_controls_state()

@@ -61,6 +61,7 @@ from comix_imgedit.ui.dialogs import BatchSummaryDialog, ReconstructionDialog
 from comix_imgedit.ui.fog_panel import FogPanelWidget, FogReimportDialog
 from comix_imgedit.ui.inspector import InspectorWidget
 from comix_imgedit.ui.replace_review import ReplaceReviewDialog
+from comix_imgedit.ui.segment_resizer import SegmentResizerWidget
 from comix_imgedit.ui.tool_icons import make_tool_icon
 from comix_imgedit.ui.viewport import SUPPORTED_DROP_EXTS, ViewportTool, ViewportWidget
 
@@ -458,12 +459,24 @@ class MainWindow(QMainWindow):
         self.mode_fog_btn.setToolTip(
             "Non-destructive Foreground Protection / Fog Masking for background editing."
         )
+        self.mode_resizer_btn = QPushButton("Segment Resizer")
+        self.mode_resizer_btn.setObjectName("modeResizerBtn")
+        self.mode_resizer_btn.setIcon(make_tool_icon("mode_resizer", size=16))
+        self.mode_resizer_btn.setIconSize(QSize(16, 16))
+        self.mode_resizer_btn.setCheckable(True)
+        self.mode_resizer_btn.setToolTip(
+            "Import an external image, resize to manual or selected segment dimensions, "
+            "save lossless PNG, or replace the selected segment directly."
+        )
         self.mode_group.addButton(self.mode_segments_btn)
         self.mode_group.addButton(self.mode_fog_btn)
+        self.mode_group.addButton(self.mode_resizer_btn)
         self.mode_segments_btn.clicked.connect(lambda: self.set_workspace_mode("segments"))
         self.mode_fog_btn.clicked.connect(lambda: self.set_workspace_mode("fog"))
+        self.mode_resizer_btn.clicked.connect(lambda: self.set_workspace_mode("resizer"))
         top_layout.addWidget(self.mode_segments_btn)
         top_layout.addWidget(self.mode_fog_btn)
+        top_layout.addWidget(self.mode_resizer_btn)
 
         top_layout.addStretch(1)
 
@@ -539,8 +552,10 @@ class MainWindow(QMainWindow):
         self.toast = ToastWidget()
         root_col.addWidget(self.toast)
 
-        # 2. Main 3-region body
-        body_row = QHBoxLayout()
+        # 2. Main workspace stack: Page 0 = canvas (Segments / Fog), Page 1 = Segment Resizer
+        self.workspace_stack = QStackedWidget()
+        self._canvas_workspace_widget = QWidget()
+        body_row = QHBoxLayout(self._canvas_workspace_widget)
         body_row.setContentsMargins(0, 0, 0, 0)
         body_row.setSpacing(0)
 
@@ -776,7 +791,19 @@ class MainWindow(QMainWindow):
         insp_layout.addWidget(self.right_pane_stack)
         body_row.addWidget(inspector_frame)
 
-        root_col.addLayout(body_row, stretch=1)
+        self.segment_resizer = SegmentResizerWidget()
+        self.segment_resizer.import_image_requested.connect(self._on_resizer_import_clicked)
+        self.segment_resizer.file_dropped.connect(self.import_resizer_image)
+        self.segment_resizer.save_resized_requested.connect(self._on_resizer_save_clicked)
+        self.segment_resizer.replace_segment_requested.connect(self.apply_resizer_to_segment)
+        self.segment_resizer.segment_choice_changed.connect(self._on_resizer_segment_chosen)
+        self.segment_resizer.resize_error.connect(self.show_comix_error)
+
+        self.workspace_stack.addWidget(self._canvas_workspace_widget)
+        self.workspace_stack.addWidget(self.segment_resizer)
+        self.workspace_stack.setCurrentWidget(self._canvas_workspace_widget)
+
+        root_col.addWidget(self.workspace_stack, stretch=1)
         self.setCentralWidget(central)
 
         # 3. Status bar (#b8bcc6 on #1d1f24)
@@ -828,6 +855,8 @@ class MainWindow(QMainWindow):
             self._tool_shortcuts[key_str] = sc
 
     def _on_tool_shortcut(self, tool: ViewportTool) -> None:
+        if self._workspace_mode == "resizer":
+            return
         if self._workspace_mode == "fog":
             if tool in self._fog_tool_button_map:
                 self.set_active_tool(tool)
@@ -836,20 +865,30 @@ class MainWindow(QMainWindow):
                 self.set_active_tool(tool)
 
     def set_workspace_mode(self, mode: str) -> None:
-        """Switch between 'segments' (patch/jigsaw) and 'fog' (Foreground Protection) modes."""
-        if mode not in ("segments", "fog"):
+        """Switch between 'segments', 'fog' (Fog Mask), and 'resizer' (Segment Resizer)."""
+        if mode not in ("segments", "fog", "resizer"):
             return
         if mode == self._workspace_mode:
             return
         if self._workspace_mode == "segments":
             self._last_segment_tool = self.viewport.tool
-        else:
+        elif self._workspace_mode == "fog":
             self._last_fog_tool = self.viewport.tool
 
         self._workspace_mode = mode
         is_fog = mode == "fog"
-        self.mode_segments_btn.setChecked(not is_fog)
+        is_resizer = mode == "resizer"
+        self.mode_segments_btn.setChecked(mode == "segments")
         self.mode_fog_btn.setChecked(is_fog)
+        self.mode_resizer_btn.setChecked(is_resizer)
+
+        if is_resizer:
+            self.workspace_stack.setCurrentWidget(self.segment_resizer)
+            self._sync_resizer_segments()
+            self._refresh_action_states()
+            return
+
+        self.workspace_stack.setCurrentWidget(self._canvas_workspace_widget)
         self.left_rail_stack.setCurrentIndex(1 if is_fog else 0)
         self.right_pane_stack.setCurrentIndex(1 if is_fog else 0)
         self.viewport.set_fog_mode(is_fog)
@@ -1406,6 +1445,9 @@ class MainWindow(QMainWindow):
 
     def handle_dropped_file(self, local_path: str) -> None:
         path = Path(local_path)
+        if self._workspace_mode == "resizer":
+            self.import_resizer_image(path)
+            return
         if (
             self._workspace_mode == "segments"
             and self.controller.is_open
@@ -2139,10 +2181,172 @@ class MainWindow(QMainWindow):
         self._sync_segments_ui()
         self._refresh_action_states()
 
+    # --- Segment Resizer tab workflows ---
+
+    def _sync_resizer_segments(self) -> None:
+        if not hasattr(self, "segment_resizer"):
+            return
+        if not self.controller.is_open or self.controller.manifest is None:
+            self.segment_resizer.sync_segments([], None, masks={})
+            return
+        self.segment_resizer.sync_segments(
+            self.controller.manifest.segments,
+            self._selected_id,
+            masks=self.controller.masks,
+        )
+
+    def _on_resizer_segment_chosen(self, seg_id: str) -> None:
+        if seg_id and seg_id != self._selected_id:
+            self._selected_id = seg_id
+            self._sync_segments_ui()
+            self._refresh_action_states()
+
+    def import_resizer_image(
+        self,
+        path: Path | str,
+        *,
+        confirm_16bit_downconvert: bool = False,
+    ) -> bool:
+        """Decode an external PNG/JPEG into canonical RGBA8 and load it into Segment Resizer."""
+        self.dismiss_error()
+        src = Path(path)
+        try:
+            decoded = self.controller.codec.decode_image(
+                src, confirm_16bit_downconvert=confirm_16bit_downconvert
+            )
+        except ComixError as err:
+            self.show_comix_error(err)
+            return False
+        self.segment_resizer.set_source_image(decoded, src)
+        self.toast.show_toast(
+            f"Loaded {src.name} ({decoded.width}×{decoded.height} px) in Segment Resizer"
+        )
+        return True
+
+    def _on_resizer_import_clicked(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import External Image for Segment Resizer",
+            str(self._output_dir) if self._output_dir.exists() else "",
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)",
+        )
+        if not file_path:
+            return
+        try:
+            self.controller.codec.decode_image(Path(file_path))
+        except ComixError as err:
+            if err.code == ErrorCode.E_BIT_DEPTH:
+                ans = QMessageBox.question(
+                    self,
+                    "16-bit PNG Downconversion",
+                    f"{err.message}\n\nConvert 16-bit channels to 8-bit RGBA8 via rounding?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                )
+                if ans == QMessageBox.StandardButton.Yes:
+                    self.import_resizer_image(file_path, confirm_16bit_downconvert=True)
+                return
+        self.import_resizer_image(file_path)
+
+    def save_resized_image_to(self, out_path: Path | str) -> Path | None:
+        """Save the current Segment Resizer output as a lossless RGBA8 PNG."""
+        res = self.segment_resizer.last_result
+        if res is None:
+            self.show_error(
+                "Import an external image before saving.", ErrorCode.E_CORRUPT_FILE
+            )
+            return None
+        self.dismiss_error()
+        target = Path(out_path)
+        icc = (
+            self.segment_resizer.source_raster.icc_profile
+            if self.segment_resizer.source_raster is not None
+            else None
+        )
+        try:
+            self.controller.codec.save_png(res.raster, target, icc_profile=icc)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return None
+        self.toast.show_toast(
+            f"Saved resized PNG ({res.target_width}×{res.target_height} px) to {target.name}"
+        )
+        return target
+
+    def _on_resizer_save_clicked(self) -> None:
+        res = self.segment_resizer.last_result
+        if res is None:
+            return
+        stem = (
+            self.segment_resizer.source_path.stem
+            if self.segment_resizer.source_path is not None
+            else "resized"
+        )
+        seg_id = self.segment_resizer.target_segment_id
+        fname = (
+            f"{seg_id}_{stem}_{res.target_width}x{res.target_height}.png"
+            if seg_id
+            else f"{stem}_{res.target_width}x{res.target_height}.png"
+        )
+        default_out = str(self.ensure_output_dir() / fname)
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Resized PNG",
+            default_out,
+            "PNG Image (*.png)",
+        )
+        if file_path:
+            self.save_resized_image_to(file_path)
+
+    def apply_resizer_to_segment(self, seg_id: str | None = None) -> SegmentRecord | None:
+        """Immediately replace a project segment using the current resized image (undoable)."""
+        if not self.controller.is_open:
+            self.show_error(
+                "Open a base image or project before replacing a segment.",
+                ErrorCode.E_UNKNOWN_ID,
+            )
+            return None
+        target_id = seg_id or self.segment_resizer.target_segment_id or self._selected_id
+        if not target_id:
+            self.show_error("Select a segment to replace.", ErrorCode.E_UNKNOWN_ID)
+            return None
+        res = self.segment_resizer.last_result
+        if res is None:
+            self.show_error(
+                "Import an external image before replacing the segment.",
+                ErrorCode.E_CORRUPT_FILE,
+            )
+            return None
+
+        self.dismiss_error()
+        src_name = (
+            self.segment_resizer.source_path.name
+            if self.segment_resizer.source_path is not None
+            else f"{target_id}_resized.png"
+        )
+        try:
+            seg = self.controller.apply_replace(target_id, res.raster, source_name=src_name)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return None
+
+        if self.controller.composite_raster is not None:
+            self.viewport.update_region(seg.export_rect, self.controller.composite_raster)
+        self._selected_id = seg.id
+        self._sync_segments_ui()
+        self._refresh_action_states()
+        if self.segment_resizer.return_after_replace_check.isChecked():
+            self.set_workspace_mode("segments")
+        self.toast.show_toast(
+            f"Replaced {seg.id} with resized {src_name} "
+            f"({res.target_width}×{res.target_height} px)"
+        )
+        return seg
+
     def _sync_segments_ui(self) -> None:
         if not self.controller.is_open or self.controller.manifest is None:
             self.viewport.set_segments([], None, masks={})
             self.inspector.refresh_segments([], selected_id=None, thumbnails={})
+            self._sync_resizer_segments()
             return
 
         segs = self.controller.manifest.segments
@@ -2155,6 +2359,7 @@ class MainWindow(QMainWindow):
         self.inspector.set_project_mode(self.controller.manifest.mode)
         self.inspector.set_roi_active(self.controller.roi)
         self.inspector.refresh_segments(segs, selected_id=self._selected_id, thumbnails=thumbs)
+        self._sync_resizer_segments()
 
     def _on_generate_clicked(self) -> None:
         if not self.controller.is_open or self.controller.manifest is None:

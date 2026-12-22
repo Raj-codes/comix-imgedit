@@ -210,6 +210,20 @@ def _draw_tool_glyph(painter: QPainter, name: str, size: float, accent: QColor) 
         painter.setPen(QPen(fg, lw * 0.85, Qt.PenStyle.DashLine))
         painter.drawRect(QRectF(s * 0.54, s * 0.54, s * 0.32, s * 0.30))
 
+    elif name == "mode_resizer":
+        # Outer target frame + inner scaled box + diagonal double-headed resize arrow
+        painter.setPen(QPen(muted, lw * 0.8, Qt.PenStyle.DashLine))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(QRectF(s * 0.14, s * 0.14, s * 0.72, s * 0.72))
+        painter.setPen(QPen(accent, lw * 0.9))
+        painter.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 48))
+        painter.drawRect(QRectF(s * 0.14, s * 0.44, s * 0.42, s * 0.42))
+        # Diagonal arrow pointing top-right
+        painter.setPen(QPen(fg, lw * 0.95, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(s * 0.44, s * 0.56), QPointF(s * 0.78, s * 0.22))
+        painter.drawLine(QPointF(s * 0.60, s * 0.22), QPointF(s * 0.78, s * 0.22))
+        painter.drawLine(QPointF(s * 0.78, s * 0.22), QPointF(s * 0.78, s * 0.40))
+
     elif name == "auto_mask":
         # Magic wand + sparkle
         painter.setPen(QPen(fg, lw * 1.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))

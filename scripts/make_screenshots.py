@@ -296,6 +296,36 @@ def generate_screenshots(out_dir: Path) -> list[Path]:
         fwin.close()
         app.processEvents()
 
+        # ------------------------------------------------------------------
+        # 6. Segment Resizer tab matched to curved cheek segment
+        # ------------------------------------------------------------------
+        rwin = MainWindow(engine=engine, codec=codec, store=store)
+        rwin.resize(1360, 840)
+        rwin.show()
+        rwin.open_image_path(src_img)
+        rwin.controller.add_rect_segment(eyes_rect, name="Eyes")
+        cx, cy, rx, ry = cheek_ellipse
+        cmask = rasterize_ellipse(cx, cy, rx, ry, w, h)
+        s_cheek = rwin.controller.add_vector_segment(
+            SegmentKind.ELLIPSE,
+            {"type": "ellipse", "cx": cx, "cy": cy, "rx": rx, "ry": ry},
+            cmask,
+            name="Cheek light",
+        )
+        rwin.select_segment(s_cheek.id)
+        rwin.set_workspace_mode("resizer")
+        # Import the portrait itself as a demo external image being fitted/cropped to Cheek light
+        rwin.import_resizer_image(src_img)
+        rwin.segment_resizer.view_compare_btn.click()
+        app.processEvents()
+
+        shot6 = out_dir / "segment_resizer.png"
+        sz6 = _save_optimized_png_under_budget(rwin.grab(), shot6)
+        assert sz6 <= MAX_SCREENSHOT_BYTES, f"segment_resizer.png > 300 KB ({sz6})"
+        written.append(shot6)
+        rwin.close()
+        app.processEvents()
+
     for p in written:
         print(f"[make_screenshots] wrote {p} ({p.stat().st_size} bytes)")
     return written

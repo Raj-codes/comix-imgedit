@@ -76,10 +76,18 @@ from comix_imgedit.core.rasterizer import (
     rasterize_polygon,
     tight_bbox_from_mask,
 )
+from comix_imgedit.core.resizer import (
+    CropAnchor,
+    ResamplingMethod,
+    ResizeFitMode,
+    ResizeResult,
+    resize_rgba8,
+)
 
 __all__ = [
     "BSP_ALGORITHM_VERSION",
     "CLOUD_LOBES",
+    "CropAnchor",
     "Engine",
     "GRID_ALGORITHM_VERSION",
     "HEATMAP_INSIDE_RGBA",
@@ -87,6 +95,9 @@ __all__ = [
     "JIGSAW_ALGORITHM_VERSION",
     "OPAQUE_WHITE_RGBA",
     "PRNG_ALGORITHM_VERSION",
+    "ResamplingMethod",
+    "ResizeFitMode",
+    "ResizeResult",
     "SplitMix64",
     "TILE_ALGORITHM_VERSION",
     "apply_circle_mask",
@@ -129,6 +140,7 @@ __all__ = [
     "render_fog_export",
     "render_fog_overlay_rgba",
     "render_fog_preview",
+    "resize_rgba8",
     "snap_drag_rect",
     "snap_point_floor",
     "split_mask_by_cut_line",

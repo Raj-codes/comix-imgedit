@@ -57,7 +57,7 @@
 | **Edit in Krita** | Export to the output folder, launch Krita with the piece, and watch for saves. |
 | **Replace…** | Pick an edited PNG for the selected segment and open **Replace review**. |
 | **Export image** | Export the full composited canvas as a lossless RGBA8 PNG (in Fog Mask mode, exports the reconstructed foreground + edited background). |
-| **Segments \| Fog Mask** | Switch between piece segmentation/jigsaw mode and non-destructive Foreground Protection / Fog Mask mode. |
+| **Segments \| Fog Mask \| Segment Resizer** | Switch seamlessly between piece segmentation, Foreground Protection / Fog Masking, and the external-image Segment Resizer tab. |
 | **Undo / Redo** | Reversible undo/redo (`Ctrl+Z` / `Ctrl+Shift+Z`, `Ctrl+Y`) for segment replacements, fog mask edits, and background reimports. |
 
 ### Secondary Bar (Project, Batch, Layouts & Output Folder)
@@ -121,6 +121,25 @@ Use **Fog Mask** mode when you want to edit the **background** of an image in Kr
    - Choose **Exact preservation (pixel-identical)** *(default)* or opt-in **Boundary blend** (`1–24 px` interior feather).
    - Uncheck **Show Fog** (or click **Reconstructed**) to reveal your original foreground over the edited background, then click **3. Export final reconstructed PNG**. White export fog is **never** baked into the output.
 6. **Save & reopen:** Saving as `.cxproj` or `.cxpz` persists the original raster, native-resolution protection mask (`fog/protection.mask.png`), reimported background blob, visibility, view mode, and boundary blend settings.
+
+---
+
+## 3.6. Segment Resizer Tab
+
+Use the **Segment Resizer** tab when you want to import an external image (for example, a replacement background panel, prop, or edited artwork at a different resolution) and resize it to either custom pixel dimensions or the exact width and height of a selected segment:
+
+1. Click **Segment Resizer** on the top bar (`Segments` | `Fog Mask` | `Segment Resizer`). Your main canvas pan/zoom and selections stay preserved.
+2. **Import an external image:** Click **Import External Image…** or drag-and-drop a PNG/JPEG onto the preview canvas. Original pixel dimensions and aspect ratio appear immediately.
+3. **Set target dimensions:**
+   - **Auto-match selected segment:** Pick any segment in the dropdown (auto-synced with your active selection) or click **Match selected segment** to snap `W × H` to the segment's exact pixel size.
+   - **Manual dimensions:** Enter any integer `W` and `H` (`1–16384 px`), optionally toggling **Lock original aspect ratio**.
+4. **Adjust framing & quality:**
+   - **Aspect-ratio handling:** **Fit** (contain with Transparent, White, or Black letterbox padding), **Fill / Crop** (cover + crop with Center/Top/Bottom/Left/Right alignment), or **Stretch** (exact independent scale).
+   - **Resampling:** **Lanczos**, **Bicubic**, **Bilinear**, **Nearest** (crisp pixel art), or **Box**.
+   - **Preview controls:** Switch between **Resized Output** and **Original | Resized** side-by-side view, and toggle **Preview segment mask** to see curved clipping boundaries before applying.
+5. **Save or replace immediately:**
+   - **Save Resized PNG…** saves a lossless RGBA8 PNG (preserving ICC profile) to your chosen folder/filename.
+   - **Replace Selected Segment** immediately composites the resized image into the selected segment via the project's non-destructive undo stack — preserving exact coordinates, shape, clipping mask, orientation, z-order, and canvas resolution while leaving every surrounding pixel untouched (`Ctrl+Z` / `Ctrl+Shift+Z` to undo/redo; persists in `.cxproj` / `.cxpz`).
 
 ---
 

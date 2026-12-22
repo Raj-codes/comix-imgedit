@@ -4,7 +4,7 @@
   <img src="assets/comix-fix.png" alt="Comix Fix icon" width="72" />
 </p>
 
-Windows-first, offline desktop app for cutting images into pixel-exact segments (rectangles, squares, ellipses, polygons, Bézier curves) and protecting foreground subjects with non-destructive **Fog Masking** — edit pieces or backgrounds in Krita or any external editor and reinsert them with zero manual alignment.
+Windows-first, offline desktop app for cutting images into pixel-exact segments (rectangles, squares, ellipses, polygons, Bézier curves), resizing external assets to match segments directly (**Segment Resizer**), and protecting foreground subjects with non-destructive **Fog Masking** — edit pieces or backgrounds in Krita or any external editor and reinsert them with zero manual alignment.
 
 ## Screenshots
 
@@ -12,6 +12,7 @@ Windows-first, offline desktop app for cutting images into pixel-exact segments 
 ![Replace review — in-context diff heatmap and validation before applying](docs/screenshots/replace_review.png)
 ![Multi-segment portrait retouching — rectangles, squares, and curved cheek patch](docs/screenshots/batch_segments.png)
 ![Foreground Protection / Fog Masking — frosted editing preview protecting subject while exporting opaque-white mask for background editing](docs/screenshots/fog_mask.png)
+![Segment Resizer — side-by-side preview auto-matched to curved Cheek light segment with clipping mask overlay](docs/screenshots/segment_resizer.png)
 ![Manifest-only reconstruction coverage report](docs/screenshots/reconstruction_coverage.png)
 
 ## Quick Start
@@ -52,6 +53,13 @@ $env:QT_QPA_PLATFORM = "offscreen"
 3. Click **Export opaque-white masked PNG** (or **Edit masked PNG in Krita**) — writes a lossless native-size PNG with protected pixels filled strictly with opaque white `(255, 255, 255, 255)` (no concealed foreground RGB/alpha leaked).
 4. Edit the visible background externally, then click **Reimport edited background…** (validates exact dimensions & orientation; previews Before/After `Tab` and Diff heatmap).
 5. Disable **Show Fog** / switch to **Reconstructed** and click **Export final reconstructed PNG** — restores the exact original protected foreground over the edited background (default **Exact preservation** mode is pixel-identical; optional **Boundary blend** softens the inner edge). White export fog is never baked into the final image, and `.cxproj`/`.cxpz` saves retain all mask and background state.
+
+## Segment Resizer
+
+1. Switch to the **Segment Resizer** tab on the top bar (`Segments` | `Fog Mask` | `Segment Resizer`) and click **Import External Image…** (or drag-and-drop any PNG/JPEG/WebP/BMP/TIFF).
+2. Target dimensions automatically match the currently selected segment's exact `W × H` (or switch segments in the dropdown, click **Match selected segment**, or enter custom manual pixel dimensions with optional **Lock aspect ratio**).
+3. Choose aspect-ratio handling (**Fit** with Transparent/White/Black padding, **Fill / Crop** with Center/Top/Bottom/Left/Right anchor, or **Stretch**) and resampling (**Lanczos**, **Bicubic**, **Bilinear**, **Nearest**, **Box**), with live **Resized Output** / **Original | Resized** comparison and **Preview segment mask** overlay for curved shapes.
+4. Click **Save Resized PNG…** to write a lossless RGBA8 PNG locally, or click **Replace Selected Segment** to immediately insert the resized artwork into the original composition while preserving exact coordinates, shape, clipping mask, orientation, z-order, and `Ctrl+Z` / `Ctrl+Shift+Z` undo/redo.
 
 ## Documentation
 

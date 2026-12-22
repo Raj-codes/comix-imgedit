@@ -225,6 +225,42 @@ def _run_self_test(window, app, out_json: Path | None) -> int:
         window.set_workspace_mode("segments")
         checks["fog_mask_roundtrip_and_reveal"] = "ok"
 
+        # 8. Segment Resizer tab -> auto-match segment -> replace -> undo/redo -> lossless PNG
+        window.open_image_path(img_path)
+        rseg = window.add_rect_segment(RectI(24, 20, 48, 36), name="resizer_slot")
+        assert rseg is not None
+        ext_art = np.full((100, 160, 4), [220, 80, 140, 255], dtype=np.uint8)
+        ext_art_path = tmp / "external_insert.png"
+        codec.save_png(ext_art, ext_art_path)
+
+        window.set_workspace_mode("resizer")
+        app.processEvents()
+        assert window.import_resizer_image(ext_art_path)
+        assert (
+            window.segment_resizer.width_spin.value(),
+            window.segment_resizer.height_spin.value(),
+        ) == (48, 36)
+        saved_res_path = tmp / "resized_out.png"
+        assert window.save_resized_image_to(saved_res_path) == saved_res_path
+        assert codec.decode_image(saved_res_path).data.shape == (36, 48, 4)
+
+        assert window.apply_resizer_to_segment(rseg.id) is not None
+        app.processEvents()
+        assert window.workspace_mode == "segments"
+        comp_res = window.controller.composite_raster
+        assert comp_res is not None
+        assert np.all(comp_res[20:56, 24:72] == np.array([220, 80, 140, 255], dtype=np.uint8))
+        # Outside pixels remain bit-identical to original
+        assert np.array_equal(comp_res[:20, :], arr[:20, :])
+        assert window.perform_undo()
+        assert engine.rasters_equal(window.controller.composite_raster, arr, "strict")
+        assert window.perform_redo()
+        assert np.all(
+            window.controller.composite_raster[20:56, 24:72]
+            == np.array([220, 80, 140, 255], dtype=np.uint8)
+        )
+        checks["segment_resizer_roundtrip"] = "ok"
+
     payload = {
         "status": "PASS",
         "frozen": bool(getattr(sys, "frozen", False)),
