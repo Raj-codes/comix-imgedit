@@ -26,6 +26,8 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
     QSpinBox,
     QVBoxLayout,
@@ -43,9 +45,11 @@ from comix_imgedit.core.fog_mask import reconstruct_with_fog_protection
 from comix_imgedit.core.resizer import (
     MAX_RESIZE_DIM,
     CropAnchor,
+    FolderImageMatch,
     ResamplingMethod,
     ResizeFitMode,
     ResizeResult,
+    match_image_files_to_segments,
     resize_rgba8,
 )
 from comix_imgedit.ui.tool_icons import make_tool_icon
@@ -110,6 +114,7 @@ class _ResizerPreviewCanvas(QWidget):
     """High-contrast preview canvas with checkerboard backing and drag-and-drop import."""
 
     file_dropped = Signal(str)
+    folder_dropped = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -162,7 +167,8 @@ class _ResizerPreviewCanvas(QWidget):
             p.drawText(
                 card,
                 Qt.AlignmentFlag.AlignCenter,
-                "Drop an external PNG / JPEG here\nor click 'Import External Image…' on the right.",
+                "Drop an external image or folder here\n"
+                "or click 'Import Image…' / 'Choose Folder…' on the right.",
             )
             p.end()
             return
@@ -242,7 +248,11 @@ class _ResizerPreviewCanvas(QWidget):
         if mime.hasUrls():
             for url in mime.urls():
                 if url.isLocalFile():
-                    _, ext = os.path.splitext(url.toLocalFile().lower())
+                    local = url.toLocalFile()
+                    if os.path.isdir(local):
+                        event.acceptProposedAction()
+                        return
+                    _, ext = os.path.splitext(local.lower())
                     if ext in SUPPORTED_DROP_EXTS:
                         event.acceptProposedAction()
                         return
@@ -254,6 +264,10 @@ class _ResizerPreviewCanvas(QWidget):
             for url in mime.urls():
                 if url.isLocalFile():
                     local = url.toLocalFile()
+                    if os.path.isdir(local):
+                        event.acceptProposedAction()
+                        self.folder_dropped.emit(local)
+                        return
                     _, ext = os.path.splitext(local.lower())
                     if ext in SUPPORTED_DROP_EXTS:
                         event.acceptProposedAction()
@@ -263,10 +277,14 @@ class _ResizerPreviewCanvas(QWidget):
 
 
 class SegmentResizerWidget(QWidget):
-    """Segment Resizer tab: import external image, resize to manual/segment size, save/apply."""
+    """Segment Resizer tab: import external image or folder, resize, save, or batch-replace."""
 
     import_image_requested = Signal()
+    import_folder_requested = Signal()
     file_dropped = Signal(str)
+    folder_dropped = Signal(str)
+    folder_image_selected = Signal(str)
+    batch_replace_requested = Signal(object)
     save_resized_requested = Signal()
     replace_segment_requested = Signal(str)
     apply_fog_bg_requested = Signal(object)
@@ -279,6 +297,11 @@ class SegmentResizerWidget(QWidget):
         self._source_raster: CanonicalRaster | None = None
         self._source_path: Path | None = None
         self._last_result: ResizeResult | None = None
+
+        self._folder_path: Path | None = None
+        self._folder_image_paths: list[Path] = []
+        self._folder_matches: list[FolderImageMatch] = []
+        self._syncing_folder_list: bool = False
 
         self._segments: list[SegmentRecord] = []
         self._masks: dict[str, np.ndarray] = {}
@@ -294,6 +317,112 @@ class SegmentResizerWidget(QWidget):
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
+
+        # Left collapsible Folder Images & Batch Replacement panel (shown when folder chosen)
+        self.folder_panel = QFrame()
+        self.folder_panel.setObjectName("resizerFolderPanel")
+        self.folder_panel.setMinimumWidth(268)
+        self.folder_panel.setMaximumWidth(310)
+        self.folder_panel.setStyleSheet(
+            "QFrame#resizerFolderPanel { background: #1a1c21; border-right: 1px solid #2e323b; }"
+        )
+        fl = QVBoxLayout(self.folder_panel)
+        fl.setContentsMargins(10, 10, 10, 10)
+        fl.setSpacing(7)
+
+        f_hdr_row = QHBoxLayout()
+        f_hdr_row.setSpacing(6)
+        f_hdr = QLabel("FOLDER IMAGES")
+        f_hdr.setStyleSheet(
+            "color: #93c5fd; font-size: 10px; font-weight: 700; letter-spacing: 0.6px;"
+        )
+        self.folder_count_badge = QLabel("0")
+        self.folder_count_badge.setStyleSheet(
+            "background: #282b33; color: #cbd5e1; border-radius: 4px; "
+            "padding: 1px 6px; font-size: 10px; font-weight: 600;"
+        )
+        self.clear_folder_btn = QPushButton("Close")
+        self.clear_folder_btn.setObjectName("clearFolderBtn")
+        self.clear_folder_btn.setToolTip("Close folder view and return to single-image mode")
+        self.clear_folder_btn.setStyleSheet("padding: 2px 7px; font-size: 10px;")
+        self.clear_folder_btn.clicked.connect(self.clear_folder)
+        f_hdr_row.addWidget(f_hdr)
+        f_hdr_row.addWidget(self.folder_count_badge)
+        f_hdr_row.addStretch(1)
+        f_hdr_row.addWidget(self.clear_folder_btn)
+        fl.addLayout(f_hdr_row)
+
+        self.folder_path_label = QLabel("")
+        self.folder_path_label.setWordWrap(True)
+        self.folder_path_label.setStyleSheet("color: #cbd5e1; font-size: 11px; font-weight: 600;")
+        fl.addWidget(self.folder_path_label)
+
+        self.folder_match_summary = QLabel("0 matched")
+        self.folder_match_summary.setStyleSheet(
+            "background: #242730; color: #9ca3af; border: 1px solid #383c47; "
+            "border-radius: 4px; padding: 3px 8px; font-size: 11px; font-weight: 600;"
+        )
+        fl.addWidget(self.folder_match_summary)
+
+        self.folder_list = QListWidget()
+        self.folder_list.setObjectName("resizerFolderList")
+        self.folder_list.setSpacing(2)
+        self.folder_list.currentItemChanged.connect(self._on_folder_item_selected)
+        self.folder_list.itemChanged.connect(self._on_folder_item_checked_changed)
+        fl.addWidget(self.folder_list, stretch=1)
+
+        # Pop-up Batch Replace card: appears automatically when 1+ folder images match segments
+        self.batch_replace_card = QFrame()
+        self.batch_replace_card.setObjectName("resizerBatchCard")
+        self.batch_replace_card.setStyleSheet(
+            "QFrame#resizerBatchCard { background: #10261f; border: 1px solid #10b981; "
+            "border-radius: 6px; }"
+        )
+        bl = QVBoxLayout(self.batch_replace_card)
+        bl.setContentsMargins(10, 8, 10, 8)
+        bl.setSpacing(6)
+
+        b_hdr = QLabel("SEGMENT MATCHES FOUND")
+        b_hdr.setStyleSheet(
+            "color: #6ee7b7; font-size: 10px; font-weight: 700; letter-spacing: 0.5px;"
+        )
+        bl.addWidget(b_hdr)
+
+        self.batch_info_label = QLabel("")
+        self.batch_info_label.setWordWrap(True)
+        self.batch_info_label.setStyleSheet("color: #d1fae5; font-size: 11px;")
+        bl.addWidget(self.batch_info_label)
+
+        sel_row = QHBoxLayout()
+        sel_row.setSpacing(6)
+        self.batch_select_all_btn = QPushButton("Select all")
+        self.batch_select_all_btn.setStyleSheet("padding: 2px 8px; font-size: 10px;")
+        self.batch_select_all_btn.clicked.connect(lambda: self._set_all_matched_checked(True))
+        self.batch_select_none_btn = QPushButton("None")
+        self.batch_select_none_btn.setStyleSheet("padding: 2px 8px; font-size: 10px;")
+        self.batch_select_none_btn.clicked.connect(lambda: self._set_all_matched_checked(False))
+        sel_row.addWidget(self.batch_select_all_btn)
+        sel_row.addWidget(self.batch_select_none_btn)
+        sel_row.addStretch(1)
+        bl.addLayout(sel_row)
+
+        self.batch_replace_btn = QPushButton("Batch Replace Matched Segments")
+        self.batch_replace_btn.setObjectName("resizerBatchReplaceBtn")
+        self.batch_replace_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.batch_replace_btn.setStyleSheet(
+            "QPushButton { background: #059669; color: #ffffff; border: 1px solid #34d399; "
+            "border-radius: 5px; padding: 7px 10px; font-size: 12px; font-weight: 700; }"
+            "QPushButton:hover:enabled { background: #047857; }"
+            "QPushButton:disabled { background: #1f2926; color: #6b7280; border-color: #2f3e38; }"
+        )
+        self.batch_replace_btn.clicked.connect(self._on_batch_replace_clicked)
+        bl.addWidget(self.batch_replace_btn)
+
+        self.batch_replace_card.setVisible(False)
+        fl.addWidget(self.batch_replace_card)
+
+        self.folder_panel.setVisible(False)
+        root.addWidget(self.folder_panel)
 
         # Left/center preview column
         left_col = QVBoxLayout()
@@ -336,6 +465,7 @@ class SegmentResizerWidget(QWidget):
 
         self.preview_canvas = _ResizerPreviewCanvas()
         self.preview_canvas.file_dropped.connect(self.file_dropped.emit)
+        self.preview_canvas.folder_dropped.connect(self.folder_dropped.emit)
         left_col.addWidget(self.preview_canvas, stretch=1)
 
         left_wrap = QWidget()
@@ -372,17 +502,29 @@ class SegmentResizerWidget(QWidget):
         sl.setContentsMargins(10, 8, 10, 8)
         sl.setSpacing(6)
 
-        src_hdr = QLabel("EXTERNAL IMAGE")
+        src_hdr = QLabel("EXTERNAL IMAGE OR FOLDER")
         src_hdr.setStyleSheet("color: #9ca3af; font-size: 10px; font-weight: 700;")
         sl.addWidget(src_hdr)
 
-        self.import_btn = QPushButton("Import External Image…")
+        src_btn_row = QHBoxLayout()
+        src_btn_row.setSpacing(6)
+        self.import_btn = QPushButton("Import Image…")
         self.import_btn.setIcon(make_tool_icon("mode_resizer", size=15))
         self.import_btn.setIconSize(QSize(15, 15))
         self.import_btn.clicked.connect(self.import_image_requested.emit)
-        sl.addWidget(self.import_btn)
+        self.choose_folder_btn = QPushButton("Choose Folder…")
+        self.choose_folder_btn.setObjectName("chooseFolderBtn")
+        self.choose_folder_btn.setToolTip(
+            "Choose a folder to scan all images and batch-replace matching segments at once."
+        )
+        self.choose_folder_btn.clicked.connect(self.import_folder_requested.emit)
+        src_btn_row.addWidget(self.import_btn, stretch=1)
+        src_btn_row.addWidget(self.choose_folder_btn, stretch=1)
+        sl.addLayout(src_btn_row)
 
-        self.source_info_label = QLabel("Original: — (drop PNG/JPEG or click Import)")
+        self.source_info_label = QLabel(
+            "Original: — (drop image/folder or click Import / Choose Folder)"
+        )
         self.source_info_label.setWordWrap(True)
         self.source_info_label.setStyleSheet("color: #cbd5e1; font-size: 11px;")
         sl.addWidget(self.source_info_label)
@@ -612,6 +754,209 @@ class SegmentResizerWidget(QWidget):
         return self._last_result
 
     @property
+    def folder_path(self) -> Path | None:
+        return self._folder_path
+
+    @property
+    def folder_matches(self) -> list[FolderImageMatch]:
+        return list(self._folder_matches)
+
+    @property
+    def pad_rgba(self) -> tuple[int, int, int, int]:
+        val = self.pad_combo.currentData()
+        if isinstance(val, tuple) and len(val) == 4:
+            return val
+        return (0, 0, 0, 0)
+
+    def set_folder_images(
+        self,
+        folder: Path | str,
+        image_paths: list[Path],
+    ) -> list[FolderImageMatch]:
+        """Populate the Folder Browser drawer and auto-match filenames against project segments."""
+        self._folder_path = Path(folder)
+        self._folder_image_paths = list(image_paths)
+        self.folder_path_label.setText(self._folder_path.name or str(self._folder_path))
+        self.folder_path_label.setToolTip(str(self._folder_path))
+        self.folder_panel.setVisible(True)
+        self._rebuild_folder_match_list()
+        return list(self._folder_matches)
+
+    def clear_folder(self) -> None:
+        """Close the Folder Browser drawer and return to single-image mode."""
+        self._folder_path = None
+        self._folder_image_paths = []
+        self._folder_matches = []
+        self._syncing_folder_list = True
+        try:
+            self.folder_list.clear()
+        finally:
+            self._syncing_folder_list = False
+        self.batch_replace_card.setVisible(False)
+        self.folder_panel.setVisible(False)
+
+    def select_target_segment(self, seg_id: str) -> bool:
+        """Programmatically select a project segment in the target dropdown and sync W×H."""
+        idx = self.segment_combo.findData(seg_id)
+        if idx < 0:
+            return False
+        self._syncing = True
+        try:
+            self.segment_combo.setCurrentIndex(idx)
+            self._target_seg_id = seg_id
+            seg = self._get_target_segment()
+            if seg is not None and self.auto_match_check.isChecked():
+                self.width_spin.setValue(seg.export_rect.w)
+                self.height_spin.setValue(seg.export_rect.h)
+        finally:
+            self._syncing = False
+        self._recompute_preview()
+        return True
+
+    def checked_batch_matches(self) -> list[tuple[str, Path]]:
+        """Return ``(segment_id, image_path)`` pairs for all checked matched folder items."""
+        pairs: list[tuple[str, Path]] = []
+        for i in range(self.folder_list.count()):
+            item = self.folder_list.item(i)
+            seg_id = item.data(Qt.ItemDataRole.UserRole + 1)
+            path_str = item.data(Qt.ItemDataRole.UserRole)
+            if (
+                seg_id
+                and path_str
+                and (item.flags() & Qt.ItemFlag.ItemIsUserCheckable)
+                and item.checkState() == Qt.CheckState.Checked
+            ):
+                pairs.append((str(seg_id), Path(str(path_str))))
+        return pairs
+
+    def _rebuild_folder_match_list(self) -> None:
+        if self._folder_path is None:
+            return
+        # Preserve unchecked state across segment re-syncs
+        prev_unchecked: set[str] = set()
+        for i in range(self.folder_list.count()):
+            item = self.folder_list.item(i)
+            p_str = str(item.data(Qt.ItemDataRole.UserRole) or "")
+            if (
+                p_str
+                and (item.flags() & Qt.ItemFlag.ItemIsUserCheckable)
+                and item.checkState() == Qt.CheckState.Unchecked
+            ):
+                prev_unchecked.add(p_str)
+
+        self._folder_matches = match_image_files_to_segments(
+            self._folder_image_paths, self._segments
+        )
+        seg_map = {s.id: s for s in self._segments}
+
+        self._syncing_folder_list = True
+        try:
+            self.folder_list.clear()
+            matched_count = 0
+            for m in self._folder_matches:
+                item = QListWidgetItem(self.folder_list)
+                item.setData(Qt.ItemDataRole.UserRole, str(m.path))
+                item.setData(Qt.ItemDataRole.UserRole + 1, m.matched_segment_id or "")
+                item.setToolTip(str(m.path))
+
+                if m.matched_segment_id is not None and m.matched_segment_id in seg_map:
+                    matched_count += 1
+                    seg = seg_map[m.matched_segment_id]
+                    er = seg.export_rect
+                    item.setText(f"{m.filename}\n  → {seg.id} · {seg.name} ({er.w}×{er.h})")
+                    item.setForeground(QColor("#a7f3d0"))
+                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    checked = str(m.path) not in prev_unchecked
+                    item.setCheckState(
+                        Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+                    )
+                elif m.match_reason == "duplicate":
+                    item.setText(f"{m.filename}\n  ⚠ Duplicate match ({m.matched_segment_name})")
+                    item.setForeground(QColor("#fcd34d"))
+                elif m.match_reason == "ambiguous":
+                    item.setText(f"{m.filename}\n  ⚠ Ambiguous segment name")
+                    item.setForeground(QColor("#fcd34d"))
+                else:
+                    item.setText(f"{m.filename}\n  No matching segment")
+                    item.setForeground(QColor("#9ca3af"))
+                self.folder_list.addItem(item)
+        finally:
+            self._syncing_folder_list = False
+
+        total = len(self._folder_matches)
+        unmatched = total - matched_count
+        self.folder_count_badge.setText(str(total))
+        if matched_count > 0:
+            self.folder_match_summary.setText(f"{matched_count} matched · {unmatched} unmatched")
+            self.folder_match_summary.setStyleSheet(
+                "background: #112e26; color: #6ee7b7; border: 1px solid #1e5c4a; "
+                "border-radius: 4px; padding: 3px 8px; font-size: 11px; font-weight: 600;"
+            )
+            self.batch_info_label.setText(
+                f"{matched_count} image(s) match project segments by ID or name. "
+                "Each image resizes to its own segment's W×H using your current "
+                "Aspect-Ratio & Resampling settings."
+            )
+            self.batch_replace_card.setVisible(True)
+        else:
+            self.folder_match_summary.setText(
+                f"0 matched · {total} image(s)" if total else "No image files found"
+            )
+            self.folder_match_summary.setStyleSheet(
+                "background: #242730; color: #9ca3af; border: 1px solid #383c47; "
+                "border-radius: 4px; padding: 3px 8px; font-size: 11px; font-weight: 600;"
+            )
+            self.batch_replace_card.setVisible(False)
+        self._update_batch_button_state()
+
+    def _update_batch_button_state(self) -> None:
+        checked = self.checked_batch_matches()
+        n = len(checked)
+        self.batch_replace_btn.setEnabled(n > 0)
+        if n == 1:
+            self.batch_replace_btn.setText("Batch Replace 1 Matched Segment")
+        elif n > 1:
+            self.batch_replace_btn.setText(f"Batch Replace {n} Matched Segments")
+        else:
+            self.batch_replace_btn.setText("Batch Replace Matched Segments")
+
+    def _set_all_matched_checked(self, checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        self._syncing_folder_list = True
+        try:
+            for i in range(self.folder_list.count()):
+                item = self.folder_list.item(i)
+                if item.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+                    item.setCheckState(state)
+        finally:
+            self._syncing_folder_list = False
+        self._update_batch_button_state()
+
+    def _on_folder_item_selected(
+        self,
+        current: QListWidgetItem | None,
+        _previous: QListWidgetItem | None,
+    ) -> None:
+        if self._syncing_folder_list or current is None:
+            return
+        path_str = str(current.data(Qt.ItemDataRole.UserRole) or "")
+        seg_id = str(current.data(Qt.ItemDataRole.UserRole + 1) or "")
+        if seg_id:
+            self.select_target_segment(seg_id)
+        if path_str:
+            self.folder_image_selected.emit(path_str)
+
+    def _on_folder_item_checked_changed(self, _item: QListWidgetItem) -> None:
+        if self._syncing_folder_list:
+            return
+        self._update_batch_button_state()
+
+    def _on_batch_replace_clicked(self) -> None:
+        pairs = self.checked_batch_matches()
+        if pairs:
+            self.batch_replace_requested.emit(pairs)
+
+    @property
     def target_segment_id(self) -> str | None:
         if self._target_seg_id == FOG_BG_TARGET_ID:
             return None
@@ -749,6 +1094,8 @@ class SegmentResizerWidget(QWidget):
         finally:
             self._syncing = False
 
+        if self._folder_path is not None:
+            self._rebuild_folder_match_list()
         self._recompute_preview()
 
     def set_fit_mode(self, mode: ResizeFitMode | str) -> None:

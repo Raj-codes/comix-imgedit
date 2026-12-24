@@ -190,3 +190,150 @@ def test_segment_resizer_auto_match_curved_mask_replace_undo_and_persist(
     assert Engine().rasters_equal(win2.controller.composite_raster, comp_after_replace, "strict")
     reopened_seg = win2.controller.get_segment(seg_ell.id)
     assert reopened_seg.bbox == orig_bbox and reopened_seg.z == orig_z
+
+
+def test_segment_resizer_folder_batch_replace_entire_grid_and_undo(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    from PySide6.QtWidgets import QFileDialog
+
+    base_path = tmp_path / "grid_base.png"
+    base_arr = _write_unique_base(base_path, 200, 160)
+
+    win = MainWindow(
+        engine=Engine(),
+        codec=Codec(),
+        store=ProjectStore(),
+        output_dir=tmp_path / "out",
+    )
+    qtbot.addWidget(win)
+    win.show()
+    assert win.open_image_path(base_path)
+
+    # Generate a 2x2 grid (4 segments) covering the entire 200x160 image
+    segs = win.apply_generator_params("grid_rows_cols", rows=2, cols=2)
+    assert segs is not None and len(segs) == 4
+    # Give distinct custom names to verify both ID matching and segment-name matching
+    segs[2].name = "Bottom Left Panel"
+    segs[3].name = "Bottom Right Panel"
+    win._sync_segments_ui()
+
+    # Build a folder of upscaled/different-resolution replacement images + 1 unmatched file
+    batch_dir = tmp_path / "upscaled_grid"
+    batch_dir.mkdir()
+    tile_colors = {
+        segs[0].id: [240, 40, 40, 255],
+        segs[1].id: [40, 230, 60, 255],
+        segs[2].id: [50, 90, 245, 255],
+        segs[3].id: [245, 210, 40, 255],
+    }
+    filenames = {
+        segs[0].id: f"{segs[0].id}.png",  # matched by exact ID
+        segs[1].id: f"upscaled_{segs[1].id.upper()}_2x.png",  # matched by ID token
+        segs[2].id: "Bottom Left Panel.png",  # matched by exact segment name
+        segs[3].id: "bottom_right_panel.png",  # matched by normalized segment name
+    }
+    codec = Codec()
+    for seg in segs:
+        col = np.array(tile_colors[seg.id], dtype=np.uint8)
+        # Deliberately double the dimensions so resizer must resize each tile to its segment WxH
+        upscaled = np.broadcast_to(col, (seg.bbox.h * 2, seg.bbox.w * 2, 4)).copy()
+        codec.save_png(upscaled, batch_dir / filenames[seg.id])
+
+    # Add an unmatched image file (must be listed, but not replaced)
+    extra = np.full((64, 64, 4), [128, 128, 128, 255], dtype=np.uint8)
+    codec.save_png(extra, batch_dir / "unmatched_reference.png")
+
+    # Switch to Segment Resizer and choose the folder
+    win.set_workspace_mode("resizer")
+    sr = win.segment_resizer
+    assert sr.folder_panel.isHidden() is True
+    assert sr.batch_replace_card.isHidden() is True
+
+    monkeypatch.setattr(
+        QFileDialog,
+        "getExistingDirectory",
+        staticmethod(lambda *args, **kwargs: str(batch_dir)),
+    )
+    sr.choose_folder_btn.click()
+
+    # Folder panel lists all 5 images and pops up the Batch Replace option for the 4 matches
+    assert sr.folder_panel.isVisible() is True
+    assert sr.folder_list.count() == 5
+    assert sr.batch_replace_card.isVisible() is True
+    assert sr.batch_replace_btn.isEnabled() is True
+    assert sr.batch_replace_btn.text() == "Batch Replace 4 Matched Segments"
+    assert len(sr.checked_batch_matches()) == 4
+    # First matched image is auto-loaded into live preview
+    assert sr.source_raster is not None
+
+    # Execute batch replacement of the entire 2x2 grid at once
+    sr.set_fit_mode(ResizeFitMode.STRETCH)
+    sr.set_resampling_method(ResamplingMethod.NEAREST)
+    sr.batch_replace_btn.click()
+
+    # Switched back to Segments tab and every tile pixel matches its replacement color
+    assert win.workspace_mode == "segments"
+    comp = win.controller.composite_raster
+    assert comp is not None
+    assert comp.shape == (160, 200, 4)
+    for seg in win.controller.manifest.segments:
+        assert seg.state == SegmentState.REPLACED
+        b = seg.bbox
+        expected_color = np.array(tile_colors[seg.id], dtype=np.uint8)
+        assert np.all(comp[b.y : b.y2, b.x : b.x2] == expected_color)
+    comp_after_batch = comp.copy()
+
+    # One single Ctrl+Z reverts the entire grid cleanly
+    assert win.perform_undo() is True
+    assert Engine().rasters_equal(win.controller.composite_raster, base_arr, "strict")
+    for seg in win.controller.manifest.segments:
+        assert seg.state != SegmentState.REPLACED
+
+    # One single Ctrl+Shift+Z reapplies the entire grid cleanly
+    assert win.perform_redo() is True
+    assert Engine().rasters_equal(win.controller.composite_raster, comp_after_batch, "strict")
+
+    # Project save/reopen persists all 4 batch-replaced grid pieces
+    proj_dir = tmp_path / "grid_saved.cxproj"
+    assert win.save_project_to(proj_dir) == proj_dir
+    win2 = MainWindow(
+        engine=Engine(),
+        codec=Codec(),
+        store=ProjectStore(),
+        output_dir=tmp_path / "out",
+    )
+    qtbot.addWidget(win2)
+    assert win2.open_project_path(proj_dir)
+    assert Engine().rasters_equal(win2.controller.composite_raster, comp_after_batch, "strict")
+
+
+def test_segment_resizer_folder_no_matches_hides_batch_popup(qtbot, tmp_path: Path) -> None:
+    base_path = tmp_path / "base.png"
+    _write_unique_base(base_path, 160, 120)
+
+    unmatched_dir = tmp_path / "no_matches"
+    unmatched_dir.mkdir()
+    _write_external_art(unmatched_dir / "alpha.png", 80, 60)
+    _write_external_art(unmatched_dir / "beta.png", 90, 70)
+
+    win = MainWindow(
+        engine=Engine(),
+        codec=Codec(),
+        store=ProjectStore(),
+        output_dir=tmp_path / "out",
+    )
+    qtbot.addWidget(win)
+    win.show()
+    assert win.open_image_path(base_path)
+    win.add_rect_segment(RectI(10, 10, 50, 50), name="Hero Face")
+    win.set_workspace_mode("resizer")
+
+    win.import_resizer_folder(unmatched_dir)
+    sr = win.segment_resizer
+    assert sr.folder_panel.isVisible() is True
+    assert sr.folder_list.count() == 2
+    assert sr.batch_replace_card.isHidden() is True
+    assert sr.checked_batch_matches() == []
+    # First image still loaded for manual preview/resize
+    assert sr.source_path is not None and sr.source_path.name == "alpha.png"

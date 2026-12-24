@@ -56,7 +56,7 @@ $env:QT_QPA_PLATFORM = "offscreen"
 
 ## Segment Resizer
 
-1. Switch to the **Segment Resizer** tab on the top bar (`Segments` | `Fog Mask` | `Segment Resizer`) and click **Import External Image…** (or drag-and-drop any PNG/JPEG/WebP/BMP/TIFF).
+1. Switch to the **Segment Resizer** tab on the top bar (`Segments` | `Fog Mask` | `Segment Resizer`) and click **Import Image…** (or drag-and-drop any PNG/JPEG/WebP/BMP/TIFF) — or click **Choose Folder…** (or drop a folder) to scan all images in a directory, preview any file, and automatically pop up **Batch Replace N Matched Segments** whenever filenames match segment IDs or names (ideal for replacing an entire generated tile grid in one undoable step).
 2. Target dimensions automatically match the currently selected segment's exact `W × H` — or select **Full Canvas · Fog Background** to resize an externally edited fog background to exact canvas dimensions with live foreground reconstruction preview (or enter custom manual dimensions with optional **Lock aspect ratio**).
 3. Choose aspect-ratio handling (**Fit** with Transparent/White/Black padding, **Fill / Crop** with Center/Top/Bottom/Left/Right anchor, or **Stretch**) and resampling (**Lanczos**, **Bicubic**, **Bilinear**, **Nearest**, **Box**), with live **Resized Output** / **Original | Resized** comparison and **Preview segment mask** overlay for curved shapes.
 4. Click **Save Resized PNG…** to write a lossless RGBA8 PNG locally, or click **Replace Selected Segment** to immediately insert the resized artwork into the original composition while preserving exact coordinates, shape, clipping mask, orientation, z-order, and `Ctrl+Z` / `Ctrl+Shift+Z` undo/redo.

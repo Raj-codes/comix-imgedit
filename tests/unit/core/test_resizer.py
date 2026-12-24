@@ -111,3 +111,84 @@ def test_invalid_target_dimensions_raise_error() -> None:
     with pytest.raises(ComixError) as exc2:
         resize_rgba8(src, 32, -5)
     assert exc2.value.code is ErrorCode.E_INVALID_GEOMETRY
+
+
+def test_scan_and_match_folder_images_by_id_name_and_guards(tmp_path) -> None:
+    from comix_imgedit.contracts import RectI, SegmentKind, SegmentRecord, SegmentState
+    from comix_imgedit.core.resizer import scan_and_match_folder_images
+
+    segs = [
+        SegmentRecord(
+            id="s0001",
+            name="Tile 1",
+            kind=SegmentKind.RECT,
+            state=SegmentState.DRAFT,
+            z=1,
+            bbox=RectI(0, 0, 50, 50),
+            export_rect=RectI(0, 0, 50, 50),
+        ),
+        SegmentRecord(
+            id="s0002",
+            name="Left Cheek",
+            kind=SegmentKind.RECT,
+            state=SegmentState.DRAFT,
+            z=2,
+            bbox=RectI(50, 0, 50, 50),
+            export_rect=RectI(50, 0, 50, 50),
+        ),
+        SegmentRecord(
+            id="s0003",
+            name="Top Right Panel",
+            kind=SegmentKind.RECT,
+            state=SegmentState.DRAFT,
+            z=3,
+            bbox=RectI(0, 50, 50, 50),
+            export_rect=RectI(0, 50, 50, 50),
+        ),
+        SegmentRecord(
+            id="s0004",
+            name="Colliding Tile",
+            kind=SegmentKind.RECT,
+            state=SegmentState.DRAFT,
+            z=4,
+            bbox=RectI(50, 50, 50, 50),
+            export_rect=RectI(50, 50, 50, 50),
+        ),
+    ]
+
+    for fname in (
+        "s0001.png",
+        "s0001.mask.png",
+        "Left Cheek.png",
+        "top_right_panel.jpg",
+        "s0004.png",
+        "upscaled_S0004.webp",
+        "unrelated_bg.png",
+        "notes.txt",
+    ):
+        (tmp_path / fname).write_bytes(b"stub")
+
+    matches = scan_and_match_folder_images(tmp_path, segs)
+    by_name = {m.filename: m for m in matches}
+
+    assert "notes.txt" not in by_name
+    assert "s0001.mask.png" not in by_name
+    assert len(matches) == 6
+
+    assert by_name["s0001.png"].matched_segment_id == "s0001"
+    assert by_name["s0001.png"].match_reason == "id"
+
+    assert by_name["Left Cheek.png"].matched_segment_id == "s0002"
+    assert by_name["Left Cheek.png"].match_reason == "name"
+
+    assert by_name["top_right_panel.jpg"].matched_segment_id == "s0003"
+    assert by_name["top_right_panel.jpg"].match_reason == "name"
+
+    # Duplicate matches for s0004 are flagged and never silently resolved
+    assert by_name["s0004.png"].matched_segment_id is None
+    assert by_name["s0004.png"].match_reason == "duplicate"
+    assert by_name["upscaled_S0004.webp"].matched_segment_id is None
+    assert by_name["upscaled_S0004.webp"].match_reason == "duplicate"
+
+    assert by_name["unrelated_bg.png"].matched_segment_id is None
+    assert by_name["unrelated_bg.png"].match_reason is None

@@ -132,7 +132,9 @@ Use **Fog Mask** mode when you want to edit the **background** of an image in Kr
 Use the **Segment Resizer** tab when you want to import an external image (for example, a replacement background panel, prop, or edited artwork at a different resolution) and resize it to either custom pixel dimensions or the exact width and height of a selected segment:
 
 1. Click **Segment Resizer** on the top bar (`Segments` | `Fog Mask` | `Segment Resizer`). Your main canvas pan/zoom and selections stay preserved.
-2. **Import an external image:** Click **Import External Image…** or drag-and-drop a PNG/JPEG onto the preview canvas. Original pixel dimensions and aspect ratio appear immediately.
+2. **Import an external image or folder:**
+   - **Single image:** Click **Import Image…** or drag-and-drop a PNG/JPEG onto the preview canvas. Original pixel dimensions and aspect ratio appear immediately.
+   - **Batch folder (replace an entire grid at once):** Click **Choose Folder…** (or drag-and-drop a folder onto the preview canvas). A **Folder Images** drawer lists every image file in the folder (`*.mask.png` files are ignored automatically), lets you click any image to inspect its live resized preview, and automatically matches filenames against your project's segment IDs (e.g. `s0001.png`, `upscaled_s0002_2x.png`) or segment names (e.g. `Tile 1.png`, `left_cheek.png`). Whenever one or more files match, a **Segment Matches Found** panel pops up with per-file checkboxes and **Batch Replace N Matched Segments** — resizing every checked image to its matched segment's exact `W × H` using your current Aspect & Resampling settings and replacing the entire grid atomically in a single `Ctrl+Z`-undoable step.
 3. **Set target dimensions:**
    - **Auto-match selected segment:** Pick any segment in the dropdown (auto-synced with your active selection) or click **Match selected segment** to snap `W × H` to the segment's exact pixel size.
    - **Manual dimensions:** Enter any integer `W` and `H` (`1–16384 px`), optionally toggling **Lock original aspect ratio**.

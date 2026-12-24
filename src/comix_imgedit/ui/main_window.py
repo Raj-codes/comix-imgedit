@@ -805,7 +805,13 @@ class MainWindow(QMainWindow):
 
         self.segment_resizer = SegmentResizerWidget()
         self.segment_resizer.import_image_requested.connect(self._on_resizer_import_clicked)
+        self.segment_resizer.import_folder_requested.connect(
+            self._on_resizer_choose_folder_clicked
+        )
         self.segment_resizer.file_dropped.connect(self.import_resizer_image)
+        self.segment_resizer.folder_dropped.connect(self.import_resizer_folder)
+        self.segment_resizer.folder_image_selected.connect(self._on_resizer_folder_image_selected)
+        self.segment_resizer.batch_replace_requested.connect(self.apply_resizer_batch_replace)
         self.segment_resizer.save_resized_requested.connect(self._on_resizer_save_clicked)
         self.segment_resizer.replace_segment_requested.connect(self.apply_resizer_to_segment)
         self.segment_resizer.apply_fog_bg_requested.connect(self.apply_resizer_as_fog_background)
@@ -1470,7 +1476,10 @@ class MainWindow(QMainWindow):
     def handle_dropped_file(self, local_path: str) -> None:
         path = Path(local_path)
         if self._workspace_mode == "resizer":
-            self.import_resizer_image(path)
+            if path.is_dir():
+                self.import_resizer_folder(path)
+            else:
+                self.import_resizer_image(path)
             return
         if (
             self._workspace_mode == "segments"
@@ -2546,6 +2555,7 @@ class MainWindow(QMainWindow):
         path: Path | str,
         *,
         confirm_16bit_downconvert: bool = False,
+        show_toast: bool = True,
     ) -> bool:
         """Decode an external PNG/JPEG into canonical RGBA8 and load it into Segment Resizer."""
         self.dismiss_error()
@@ -2558,10 +2568,129 @@ class MainWindow(QMainWindow):
             self.show_comix_error(err)
             return False
         self.segment_resizer.set_source_image(decoded, src)
-        self.toast.show_toast(
-            f"Loaded {src.name} ({decoded.width}×{decoded.height} px) in Segment Resizer"
-        )
+        if show_toast:
+            self.toast.show_toast(
+                f"Loaded {src.name} ({decoded.width}×{decoded.height} px) in Segment Resizer"
+            )
         return True
+
+    def import_resizer_folder(self, folder_path: Path | str) -> list[object]:
+        """Scan a folder for images, list them in Segment Resizer, and match segment names/IDs."""
+        from comix_imgedit.core.resizer import list_folder_images
+
+        self.dismiss_error()
+        folder = Path(folder_path)
+        try:
+            image_paths = list_folder_images(folder)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return []
+
+        matches = self.segment_resizer.set_folder_images(folder, image_paths)
+        matched = [m for m in matches if m.matched_segment_id is not None]
+
+        # Auto-select & preview the first matched image (or first image if none matched)
+        if matches:
+            preview_idx = next(
+                (i for i, m in enumerate(matches) if m.matched_segment_id is not None),
+                0,
+            )
+            self.segment_resizer.folder_list.setCurrentRow(preview_idx)
+
+        if not matches:
+            self.toast.show_toast(f"No supported image files found in {folder.name}")
+        elif matched:
+            self.toast.show_toast(
+                f"Found {len(matches)} image(s) in {folder.name} — "
+                f"{len(matched)} matched project segment(s)"
+            )
+        else:
+            self.toast.show_toast(
+                f"Found {len(matches)} image(s) in {folder.name} (no segment name matches)"
+            )
+        return list(matches)
+
+    def _on_resizer_choose_folder_clicked(self) -> None:
+        start_dir = str(self._output_dir) if self._output_dir.exists() else ""
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            "Choose Folder of Images for Segment Resizer",
+            start_dir,
+        )
+        if chosen:
+            self.import_resizer_folder(chosen)
+
+    def _on_resizer_folder_image_selected(self, path_str: str) -> None:
+        self.import_resizer_image(path_str, show_toast=False)
+
+    def apply_resizer_batch_replace(
+        self,
+        pairs: list[tuple[str, Path]] | None = None,
+        *,
+        confirm_16bit_downconvert: bool = False,
+    ) -> list[SegmentRecord] | None:
+        """Resize every matched folder image to its segment's exact size & batch-replace."""
+        from comix_imgedit.core.resizer import resize_rgba8
+
+        if not self.controller.is_open:
+            self.show_error(
+                "Open a base image or project before batch-replacing segments.",
+                ErrorCode.E_UNKNOWN_ID,
+            )
+            return None
+
+        target_pairs = (
+            list(pairs) if pairs is not None else self.segment_resizer.checked_batch_matches()
+        )
+        if not target_pairs:
+            self.show_error(
+                "No matched segment images are selected for batch replacement.",
+                ErrorCode.E_UNKNOWN_ID,
+            )
+            return None
+
+        self.dismiss_error()
+        fit_mode = self.segment_resizer.fit_mode
+        resampling = self.segment_resizer.resampling_method
+        anchor = self.segment_resizer.crop_anchor
+        pad_rgba = self.segment_resizer.pad_rgba
+
+        replacements: dict[str, tuple[np.ndarray, str | None]] = {}
+        try:
+            for seg_id, img_path in target_pairs:
+                seg = self.controller.get_segment(seg_id)
+                decoded = self.controller.codec.decode_image(
+                    Path(img_path),
+                    confirm_16bit_downconvert=confirm_16bit_downconvert,
+                )
+                resized = resize_rgba8(
+                    decoded.data,
+                    seg.export_rect.w,
+                    seg.export_rect.h,
+                    fit_mode=fit_mode,
+                    resampling=resampling,
+                    anchor=anchor,
+                    pad_rgba=pad_rgba,
+                )
+                replacements[seg.id] = (resized.raster, Path(img_path).name)
+
+            replaced = self.controller.apply_batch_replace(replacements)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return None
+
+        if self.controller.composite_raster is not None:
+            self.viewport.set_raster(self.controller.composite_raster, fit=False)
+        if replaced:
+            self._selected_id = replaced[0].id
+        self._sync_segments_ui()
+        self._refresh_action_states()
+        if self.segment_resizer.return_after_replace_check.isChecked():
+            self.set_workspace_mode("segments")
+        self.toast.show_toast(
+            f"Batch replaced {len(replaced)} segment(s) from folder (Ctrl+Z to undo)"
+        )
+        return replaced
 
     def _on_resizer_import_clicked(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(
@@ -2828,7 +2957,11 @@ class MainWindow(QMainWindow):
         if mime.hasUrls():
             for url in mime.urls():
                 if url.isLocalFile():
-                    _, ext = os.path.splitext(url.toLocalFile().lower())
+                    local = url.toLocalFile()
+                    if self._workspace_mode == "resizer" and os.path.isdir(local):
+                        event.acceptProposedAction()
+                        return
+                    _, ext = os.path.splitext(local.lower())
                     if ext in SUPPORTED_DROP_EXTS:
                         event.acceptProposedAction()
                         return
@@ -2840,6 +2973,10 @@ class MainWindow(QMainWindow):
             for url in mime.urls():
                 if url.isLocalFile():
                     local = url.toLocalFile()
+                    if self._workspace_mode == "resizer" and os.path.isdir(local):
+                        event.acceptProposedAction()
+                        self.handle_dropped_file(local)
+                        return
                     _, ext = os.path.splitext(local.lower())
                     if ext in SUPPORTED_DROP_EXTS:
                         event.acceptProposedAction()

@@ -243,6 +243,50 @@ class ReplaceSegmentCommand:
 
 
 @dataclass(frozen=True)
+class BatchReplaceSegmentsCommand:
+    """Atomic undoable replacement of multiple segments in a single undo/redo step."""
+
+    items: tuple[ReplaceSegmentCommand, ...]
+    dirty_rect: RectI
+
+    @property
+    def description(self) -> str:
+        return f"Batch replace {len(self.items)} segment(s)"
+
+    def execute(self, doc: DocumentController) -> RectI | None:
+        for item in self.items:
+            seg = doc.get_segment(item.seg_id)
+            blob = doc.load_blob_patch(item.new_current.path)
+            doc.patches[seg.id] = blob
+            seg.content.current = item.new_current
+            seg.state = item.new_state
+            seg.revision = item.new_revision
+        doc.refresh_composite_region(self.dirty_rect)
+        doc.persist_manifest()
+        return self.dirty_rect
+
+    def undo(self, doc: DocumentController) -> RectI | None:
+        for item in reversed(self.items):
+            seg = doc.get_segment(item.seg_id)
+            if item.prev_current is None:
+                if seg.content.original is not None:
+                    try:
+                        doc.patches[seg.id] = doc.load_blob_patch(seg.content.original.path)
+                    except ComixError:
+                        doc.patches.pop(seg.id, None)
+                else:
+                    doc.patches.pop(seg.id, None)
+            else:
+                doc.patches[seg.id] = doc.load_blob_patch(item.prev_current.path)
+            seg.content.current = item.prev_current
+            seg.state = item.prev_state
+            seg.revision = item.prev_revision
+        doc.refresh_composite_region(self.dirty_rect)
+        doc.persist_manifest()
+        return self.dirty_rect
+
+
+@dataclass(frozen=True)
 class FogMaskEditCommand:
     """Fast undoable fog mask delta storing only the cropped changed bounding box."""
 
@@ -1677,6 +1721,99 @@ class DocumentController:
         )
         self.undo_stack.push_and_execute(cmd, self)
         return seg
+
+    def apply_batch_replace(
+        self,
+        replacements: dict[str, tuple[np.ndarray | CanonicalRaster, str | None]],
+    ) -> list[SegmentRecord]:
+        """Atomically replace multiple segments in a single undoable command."""
+        self._require_open()
+        assert self.manifest is not None
+        assert self.project_dir is not None
+
+        if not replacements:
+            return []
+
+        # Phase 1: Validate every target segment and exact patch dimensions up front
+        validated: list[tuple[SegmentRecord, np.ndarray, str | None]] = []
+        for seg_id, (rep_raster, source_name) in replacements.items():
+            seg = self.get_segment(seg_id)
+            arr = (
+                np.ascontiguousarray(rep_raster.data, dtype=np.uint8)
+                if isinstance(rep_raster, CanonicalRaster)
+                else np.ascontiguousarray(rep_raster, dtype=np.uint8)
+            )
+            exp_w, exp_h = seg.export_rect.w, seg.export_rect.h
+            if arr.ndim != 3 or arr.shape[2] != 4 or (arr.shape[1], arr.shape[0]) != (exp_w, exp_h):
+                act_h = arr.shape[0] if arr.ndim >= 2 else 0
+                act_w = arr.shape[1] if arr.ndim >= 2 else 0
+                label = source_name or f"{seg.id}.png"
+                raise ComixError(
+                    ErrorCode.E_SIZE_MISMATCH,
+                    f"{label} is {act_w}x{act_h} px; segment {seg.id} expects {exp_w}x{exp_h} px. "
+                    "Nothing was applied.",
+                    {
+                        "segment_id": seg.id,
+                        "expected_width": exp_w,
+                        "expected_height": exp_h,
+                        "actual_width": act_w,
+                        "actual_height": act_h,
+                    },
+                )
+            validated.append((seg, arr, source_name))
+
+        # Phase 2: Store original pieces (if draft) and content-addressed replacement blobs
+        now_iso = datetime.now(UTC).isoformat()
+        icc = self._current_icc_profile()
+        sub_cmds: list[ReplaceSegmentCommand] = []
+        min_x = min(s.export_rect.x for s, _, _ in validated)
+        min_y = min(s.export_rect.y for s, _, _ in validated)
+        max_x2 = max(s.export_rect.x2 for s, _, _ in validated)
+        max_y2 = max(s.export_rect.y2 for s, _, _ in validated)
+        dirty = RectI(min_x, min_y, max_x2 - min_x, max_y2 - min_y)
+
+        for seg, arr, source_name in validated:
+            mask = self._get_segment_mask(seg)
+            if seg.content.original is None and self.base_raster is not None:
+                orig_patch = self.engine.extract_patch(
+                    self.base_raster.data, seg.export_rect, mask=mask, bbox=seg.bbox
+                )
+                self.store.save_piece(self.project_dir, self.manifest, seg, orig_patch, mask=mask)
+
+            clean_arr = self._mask_patch_outside_if_needed(seg, arr, mask)
+            sha = self.engine.raster_sha256(clean_arr)
+            blob_path = self.store.store_blob(
+                self.project_dir,
+                clean_arr,
+                sha,
+                icc_profile=icc,
+            )
+            try:
+                rel_path = blob_path.relative_to(self.project_dir).as_posix()
+            except ValueError:
+                rel_path = f"blobs/{sha}.png"
+
+            new_ref = ContentRef(
+                path=rel_path,
+                raster_sha256=sha,
+                imported_from=source_name,
+                imported_at=now_iso,
+            )
+            sub_cmds.append(
+                ReplaceSegmentCommand(
+                    seg_id=seg.id,
+                    prev_state=seg.state,
+                    prev_current=seg.content.current,
+                    prev_revision=seg.revision,
+                    new_state=SegmentState.REPLACED,
+                    new_current=new_ref,
+                    new_revision=seg.revision + 1,
+                )
+            )
+
+        batch_cmd = BatchReplaceSegmentsCommand(items=tuple(sub_cmds), dirty_rect=dirty)
+        self.undo_stack.push_and_execute(batch_cmd, self)
+        return [seg for seg, _, _ in validated]
 
     def undo(self) -> RectI | None:
         self._require_open()

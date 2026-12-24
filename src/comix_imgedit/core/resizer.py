@@ -8,16 +8,24 @@ already match.
 
 from __future__ import annotations
 
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-from comix_imgedit.contracts import ComixError, ErrorCode
+from comix_imgedit.contracts import ComixError, ErrorCode, SegmentRecord
 from comix_imgedit.core.hashing import validate_rgba8_array
 
 MAX_RESIZE_DIM = 16384
+SUPPORTED_RESIZER_IMAGE_EXTS: frozenset[str] = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+)
+_SEG_ID_TOKEN_RE = re.compile(r"(?<![a-z0-9])(s[0-9]{4,})(?![a-z0-9])", re.IGNORECASE)
+_NAME_NORM_RE = re.compile(r"[\s_\-]+")
 
 
 class ResizeFitMode(StrEnum):
@@ -255,3 +263,153 @@ def resize_rgba8(
         offset_x=-cx0,
         offset_y=-cy0,
     )
+
+
+@dataclass(frozen=True)
+class FolderImageMatch:
+    """One image file discovered in a folder and its resolved segment match (if any)."""
+
+    path: Path
+    filename: str
+    matched_segment_id: str | None
+    matched_segment_name: str | None
+    match_reason: str | None = None  # "id" | "name" | "duplicate" | "ambiguous" | None
+
+
+def _normalize_match_name(text: str) -> str:
+    return _NAME_NORM_RE.sub("_", text.strip().lower()).strip("_")
+
+
+def _natural_sort_key(path: Path) -> tuple[object, ...]:
+    parts = re.split(r"([0-9]+)", path.name.lower())
+    return tuple(int(p) if p.isdigit() else p for p in parts)
+
+
+def list_folder_images(folder: Path | str) -> list[Path]:
+    """List supported image files directly inside ``folder`` (skipping ``*.mask.png``)."""
+    root = Path(folder)
+    if not root.is_dir():
+        raise ComixError(
+            ErrorCode.E_CORRUPT_FILE,
+            f"Folder does not exist or is not a directory: {root}",
+            {"path": str(root)},
+        )
+    files = [
+        p
+        for p in root.iterdir()
+        if p.is_file()
+        and p.suffix.lower() in SUPPORTED_RESIZER_IMAGE_EXTS
+        and not p.name.lower().endswith(".mask.png")
+    ]
+    files.sort(key=_natural_sort_key)
+    return files
+
+
+def match_image_files_to_segments(
+    image_paths: Sequence[Path],
+    segments: Sequence[SegmentRecord],
+) -> list[FolderImageMatch]:
+    """Match image filenames deterministically to project segments by ID or unique name.
+
+    Matching priority per file:
+    1. Segment ID token in filename stem (e.g. ``s0001.png``, ``tile_s0001_v2.png``).
+    2. Exact or separator-normalized segment name (e.g. ``Tile 1.png`` / ``tile_1.png``),
+       only when that segment name is unique in ``segments``.
+    If multiple files match the same segment ID, all colliding files are marked ``duplicate``
+    so ambiguous replacements are never applied silently.
+    """
+    seg_by_id: dict[str, SegmentRecord] = {s.id.lower(): s for s in segments}
+    segs_by_exact_name: dict[str, list[SegmentRecord]] = {}
+    segs_by_norm_name: dict[str, list[SegmentRecord]] = {}
+    for seg in segments:
+        exact = seg.name.strip().lower()
+        if exact:
+            segs_by_exact_name.setdefault(exact, []).append(seg)
+        norm = _normalize_match_name(seg.name)
+        if norm:
+            segs_by_norm_name.setdefault(norm, []).append(seg)
+
+    prelim: list[tuple[Path, SegmentRecord | None, str | None]] = []
+    match_counts: dict[str, int] = {}
+
+    for path in image_paths:
+        stem = path.stem
+        matched_seg: SegmentRecord | None = None
+        reason: str | None = None
+
+        # 1. Segment ID token match
+        id_tokens = list(dict.fromkeys(m.group(1).lower() for m in _SEG_ID_TOKEN_RE.finditer(stem)))
+        if len(id_tokens) == 1 and id_tokens[0] in seg_by_id:
+            matched_seg = seg_by_id[id_tokens[0]]
+            reason = "id"
+        elif len(id_tokens) > 1:
+            known_tokens = [tok for tok in id_tokens if tok in seg_by_id]
+            if len(known_tokens) > 1:
+                reason = "ambiguous"
+            elif len(known_tokens) == 1:
+                matched_seg = seg_by_id[known_tokens[0]]
+                reason = "id"
+
+        # 2. Segment name match (exact lowercase, then separator-normalized)
+        if matched_seg is None and reason is None:
+            exact_stem = stem.strip().lower()
+            exact_hits = segs_by_exact_name.get(exact_stem, [])
+            if len(exact_hits) == 1:
+                matched_seg = exact_hits[0]
+                reason = "name"
+            elif len(exact_hits) > 1:
+                reason = "ambiguous"
+            else:
+                norm_stem = _normalize_match_name(stem)
+                norm_hits = segs_by_norm_name.get(norm_stem, []) if norm_stem else []
+                if len(norm_hits) == 1:
+                    matched_seg = norm_hits[0]
+                    reason = "name"
+                elif len(norm_hits) > 1:
+                    reason = "ambiguous"
+
+        if matched_seg is not None:
+            match_counts[matched_seg.id] = match_counts.get(matched_seg.id, 0) + 1
+        prelim.append((path, matched_seg, reason))
+
+    results: list[FolderImageMatch] = []
+    for path, seg, reason in prelim:
+        if seg is not None and match_counts.get(seg.id, 0) > 1:
+            results.append(
+                FolderImageMatch(
+                    path=path,
+                    filename=path.name,
+                    matched_segment_id=None,
+                    matched_segment_name=seg.name,
+                    match_reason="duplicate",
+                )
+            )
+        elif seg is not None:
+            results.append(
+                FolderImageMatch(
+                    path=path,
+                    filename=path.name,
+                    matched_segment_id=seg.id,
+                    matched_segment_name=seg.name,
+                    match_reason=reason,
+                )
+            )
+        else:
+            results.append(
+                FolderImageMatch(
+                    path=path,
+                    filename=path.name,
+                    matched_segment_id=None,
+                    matched_segment_name=None,
+                    match_reason=reason,
+                )
+            )
+    return results
+
+
+def scan_and_match_folder_images(
+    folder: Path | str,
+    segments: Sequence[SegmentRecord],
+) -> list[FolderImageMatch]:
+    """Scan ``folder`` for supported images and match them to ``segments``."""
+    return match_image_files_to_segments(list_folder_images(folder), segments)
