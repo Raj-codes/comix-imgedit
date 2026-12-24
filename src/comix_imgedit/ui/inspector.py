@@ -189,6 +189,7 @@ class InspectorWidget(QWidget):
     duplicate_requested = Signal(str)
     segment_selected = Signal(str)
     delete_requested = Signal(object)
+    export_all_requested = Signal()
     z_order_changed = Signal(str, int)
     feather_changed = Signal(str, bool, int)
     context_margin_changed = Signal(str, int)
@@ -462,6 +463,21 @@ class InspectorWidget(QWidget):
         self.segment_list.installEventFilter(self)
         root.addWidget(self.segment_list, stretch=1)
 
+        self.export_all_segments_btn = QPushButton("Export all pieces…")
+        self.export_all_segments_btn.setObjectName("exportAllSegmentsBtn")
+        self.export_all_segments_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.export_all_segments_btn.setToolTip(
+            "Save/export every created segment piece at once as lossless PNGs into a folder"
+        )
+        self.export_all_segments_btn.setStyleSheet(
+            "QPushButton { background: #059669; color: #ffffff; border: 1px solid #10b981; "
+            "border-radius: 5px; padding: 6px 10px; font-size: 12px; font-weight: 600; }"
+            "QPushButton:hover:enabled { background: #047857; }"
+            "QPushButton:disabled { background: #1f2228; color: #6b7280; border-color: #2d313b; }"
+        )
+        self.export_all_segments_btn.clicked.connect(self.export_all_requested.emit)
+        root.addWidget(self.export_all_segments_btn)
+
         self._update_enabled_state()
 
     def selected_segment_ids(self) -> list[str]:
@@ -718,6 +734,14 @@ class InspectorWidget(QWidget):
         self.delete_seg_btn.setText(
             f"Delete ({len(sel_ids)})" if len(sel_ids) > 1 else "Delete"
         )
+
+        has_any_segs = self._document_open and self._segment_count > 0
+        self.export_all_segments_btn.setEnabled(has_any_segs)
+        if self._segment_count > 0:
+            noun = "piece" if self._segment_count == 1 else "pieces"
+            self.export_all_segments_btn.setText(f"Export all {self._segment_count} {noun}…")
+        else:
+            self.export_all_segments_btn.setText("Export all pieces…")
 
     def _on_feather_ui_changed(self) -> None:
         self._update_enabled_state()

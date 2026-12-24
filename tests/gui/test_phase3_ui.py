@@ -130,3 +130,113 @@ def test_output_folder_default_change_and_open(qtbot, tmp_path: Path) -> None:
     assert win.output_dir == new_dir
     assert str(new_dir) in win.output_folder_btn.toolTip()
     assert str(new_dir) in win.change_output_btn.toolTip()
+
+
+def test_generator_dialog_generate_and_export_all_button(qtbot) -> None:
+    dlg_plain = GeneratorDialog(640, 480)
+    qtbot.addWidget(dlg_plain)
+    dlg_plain.set_mode("grid_tiles")
+    dlg_plain.tile_w_spin.setValue(160)
+    dlg_plain.tile_h_spin.setValue(160)
+    dlg_plain.generate_btn.click()
+    assert dlg_plain.result() == QDialog.DialogCode.Accepted
+    assert dlg_plain.should_export_all() is False
+    assert dlg_plain.result_params()["type"] == "grid_tiles"
+
+    dlg_exp = GeneratorDialog(640, 480)
+    qtbot.addWidget(dlg_exp)
+    dlg_exp.set_mode("grid_rows_cols")
+    dlg_exp.grid_rows_spin.setValue(2)
+    dlg_exp.grid_cols_spin.setValue(3)
+    dlg_exp.generate_and_export_btn.click()
+    assert dlg_exp.result() == QDialog.DialogCode.Accepted
+    assert dlg_exp.should_export_all() is True
+    assert dlg_exp.result_params() == {
+        "type": "grid_rows_cols",
+        "rows": 2,
+        "cols": 3,
+        "roi": None,
+    }
+
+
+def test_export_all_pieces_button_in_inspector_and_generate_export_flow(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    from PySide6.QtWidgets import QFileDialog
+
+    from comix_imgedit.contracts import SegmentState
+
+    # Build a unique-pixel synthetic image so we verify pixel-exact batch tile export
+    w, h = 120, 90
+    yy, xx = np.mgrid[0:h, 0:w]
+    arr = np.stack(
+        [
+            (xx * 2 % 256).astype(np.uint8),
+            (yy * 2 % 256).astype(np.uint8),
+            ((xx + yy) % 256).astype(np.uint8),
+            np.full((h, w), 255, dtype=np.uint8),
+        ],
+        axis=-1,
+    )
+    img_path = tmp_path / "tiles_src.png"
+    Codec().save_png(arr, img_path)
+
+    win = MainWindow(
+        engine=Engine(),
+        codec=Codec(),
+        store=ProjectStore(),
+        output_dir=tmp_path / "out",
+    )
+    qtbot.addWidget(win)
+    win.show()
+    win.open_image_path(img_path)
+
+    # Disabled with 0 segments
+    assert win.inspector.export_all_segments_btn.isEnabled() is False
+    assert win.inspector.export_all_segments_btn.text() == "Export all pieces…"
+    assert win.export_all_btn.isEnabled() is False
+
+    # Generate 2x3 tiles (6 pieces) and verify Inspector button enables & shows exact count
+    segs = win.apply_generator_params("grid_rows_cols", rows=2, cols=3)
+    assert segs is not None and len(segs) == 6
+    assert win.inspector.export_all_segments_btn.isEnabled() is True
+    assert win.inspector.export_all_segments_btn.text() == "Export all 6 pieces…"
+    assert win.export_all_btn.isEnabled() is True
+
+    # Clicking Inspector's "Export all 6 pieces…" exports every tile PNG at once
+    export_dir = tmp_path / "exported_tiles"
+    export_dir.mkdir()
+    monkeypatch.setattr(
+        QFileDialog,
+        "getExistingDirectory",
+        staticmethod(lambda *args, **kwargs: str(export_dir)),
+    )
+    win.inspector.export_all_segments_btn.click()
+
+    assert win.controller.manifest is not None
+    codec = Codec()
+    for seg in win.controller.manifest.segments:
+        out_png = export_dir / f"{seg.id.lower()}.png"
+        assert out_png.is_file()
+        decoded = codec.decode_image(out_png)
+        expected = arr[
+            seg.bbox.y : seg.bbox.y + seg.bbox.h,
+            seg.bbox.x : seg.bbox.x + seg.bbox.w,
+        ]
+        assert np.array_equal(decoded.data, expected)
+        assert seg.state == SegmentState.EXPORTED
+    assert "Exported 6 piece(s)" in win.toast.text()
+    assert "exported_tiles" in win.toast.text()
+
+    # Also verify one-step generate_and_export_all with jigsaw tiles (writes PNGs + mask PNGs)
+    jig_dir = tmp_path / "exported_jigsaw"
+    written = win.generate_and_export_all(
+        "jigsaw_grid", jig_dir, rows=2, cols=2, seed=7, tab_ratio=0.2
+    )
+    assert written is not None
+    assert len(written) == 8  # 4 piece PNGs + 4 mask PNGs
+    for seg in win.controller.manifest.segments:
+        assert (jig_dir / f"{seg.id.lower()}.png").is_file()
+        assert (jig_dir / f"{seg.id.lower()}.mask.png").is_file()
+    assert len(list(jig_dir.glob("s*.png"))) == 8
+    assert len(list(jig_dir.glob("s*.mask.png"))) == 4

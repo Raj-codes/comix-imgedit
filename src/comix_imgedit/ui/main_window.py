@@ -506,7 +506,10 @@ class MainWindow(QMainWindow):
         self.save_project_btn = QPushButton("Save .cxproj")
         self.open_project_btn = QPushButton("Open .cxproj")
         self.export_bundle_btn = QPushButton("Export .cxpz")
-        self.export_all_btn = QPushButton("Export all")
+        self.export_all_btn = QPushButton("Export all pieces…")
+        self.export_all_btn.setToolTip(
+            "Save/export all created segment pieces at once as lossless PNGs into a folder."
+        )
         self.import_folder_btn = QPushButton("Import folder")
         self.generate_btn = QPushButton("Generate…")
         self.rebuild_btn = QPushButton("Rebuild")
@@ -767,6 +770,7 @@ class MainWindow(QMainWindow):
         self.inspector.duplicate_requested.connect(self._on_inspector_duplicate_requested)
         self.inspector.segment_selected.connect(self._on_segment_selected)
         self.inspector.delete_requested.connect(self._on_inspector_delete_requested)
+        self.inspector.export_all_requested.connect(self._on_export_all_clicked)
         self.inspector.z_order_changed.connect(self._on_inspector_z_order_changed)
         self.inspector.feather_changed.connect(self._on_inspector_feather_changed)
         self.inspector.context_margin_changed.connect(self._on_inspector_margin_changed)
@@ -1088,7 +1092,18 @@ class MainWindow(QMainWindow):
             return None
         self._sync_segments_ui()
         self._refresh_action_states()
-        self.toast.show_toast(f"Exported {len(paths)} file(s)")
+        seg_count = (
+            len(self.controller.manifest.segments)
+            if self.controller.manifest is not None
+            else len(paths)
+        )
+        dest_name = Path(out_dir).name if out_dir is not None else "pieces"
+        if len(paths) == seg_count:
+            self.toast.show_toast(f"Exported {seg_count} piece(s) to {dest_name}")
+        else:
+            self.toast.show_toast(
+                f"Exported {seg_count} piece(s) ({len(paths)} file(s)) to {dest_name}"
+            )
         return paths
 
     def import_batch_folder(
@@ -1597,10 +1612,14 @@ class MainWindow(QMainWindow):
             self.export_bundle_to(file_path)
 
     def _on_export_all_clicked(self) -> None:
-        if not self.controller.is_open:
+        if (
+            not self.controller.is_open
+            or self.controller.manifest is None
+            or not self.controller.manifest.segments
+        ):
             return
         chosen = QFileDialog.getExistingDirectory(
-            self, "Export All Pieces to Folder", str(self.ensure_output_dir())
+            self, "Export All Segment Pieces to Folder", str(self.ensure_output_dir())
         )
         if chosen:
             self.export_all_to(chosen)
@@ -2696,21 +2715,38 @@ class MainWindow(QMainWindow):
         if not params:
             return
         gen_type = str(params.pop("type"))
-        self.apply_generator_params(gen_type, **params)
+        segs = self.apply_generator_params(gen_type, **params)
+        if segs and dlg.should_export_all():
+            self._on_export_all_clicked()
 
-    def apply_generator_params(self, gen_type: str, **params) -> None:
+    def apply_generator_params(
+        self, gen_type: str, **params
+    ) -> list[SegmentRecord] | None:
         self.dismiss_error()
         try:
             segs = self.controller.apply_generator_layout(gen_type, **params)
         except ComixError as err:
             self.show_comix_error(err)
-            return
+            return None
         self._selected_id = segs[0].id if segs else None
         if self.controller.composite_raster is not None:
             self.viewport.set_raster(self.controller.composite_raster, fit=False)
         self._sync_segments_ui()
         self._refresh_action_states()
         self.toast.show_toast(f"Generated {len(segs)} partition piece(s) ({gen_type})")
+        return segs
+
+    def generate_and_export_all(
+        self,
+        gen_type: str,
+        out_dir: Path | str,
+        **params,
+    ) -> list[Path] | None:
+        """Generate a partition/tile layout and immediately export all created pieces."""
+        segs = self.apply_generator_params(gen_type, **params)
+        if not segs:
+            return None
+        return self.export_all_to(out_dir)
 
     def _on_inspector_feather_changed(self, seg_id: str, enabled: bool, radius_px: int) -> None:
         if not self.controller.is_open:

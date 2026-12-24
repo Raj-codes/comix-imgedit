@@ -66,9 +66,9 @@
 | **Save .cxproj** | Save the project folder (`manifest.json`, `base.png`, `pieces/`, `masks/`, `blobs/`). |
 | **Open .cxproj** | Reopen a project folder (works even if `base.png` was deleted → Reconstruction mode). |
 | **Export .cxpz** | Package the project into a single portable ZIP bundle (`.cxpz`). |
-| **Export all** | Batch-export every segment (`s0001.png`, plus `s0001.mask.png` for non-rect shapes). |
+| **Export all pieces…** | Batch-export every created segment piece at once (`s0001.png`, `s0002.png`, …, plus `<id>.mask.png` for non-rect shapes) into a chosen folder. Also available right below the **Segments** list in the right inspector (`Export all N pieces…`). |
 | **Import folder** | Batch-import edited PNGs matched strictly by segment ID in the filename stem (e.g. `s0001.png`, `cheek_s0002_v2.png`) and display a **Batch Summary** (Matched / Unchanged / Unmatched / Rejected). |
-| **Generate…** | Create a full-canvas or ROI partition layout (`Grid rows×cols`, `Grid tile size`, `Seeded BSP rectangles`, or `Seeded jigsaw grid`) with zero gaps and zero overlaps. |
+| **Generate…** | Create a full-canvas or ROI partition layout (`Grid rows×cols`, `Grid tile size`, `Seeded BSP rectangles`, or `Seeded jigsaw grid`) with zero gaps and zero overlaps. Click **Generate layout** to inspect first, or **Generate & Export All…** to generate every tile and save all piece PNGs at once in one step. |
 | **Rebuild** | Reconstruct the full canvas purely from exported pieces + manifest (even without `base.png`), showing the **Coverage Report** and explicit **Allow incomplete** guard. |
 | **Output folder** | Open the active output folder directly in Windows File Explorer. |
 | **Set output…** | Change and remember the default output folder (default: `B:\Graphics\Krita\comix-edit`). |
@@ -94,7 +94,7 @@
   - **Feather (`px`):** Default **OFF**. Softens edges strictly *inside* the binary mask in patch mode (automatically disabled in `partition` mode to prevent seams).
   - **Context margin (`px`):** Default `0`. Exports extra surrounding pixels so you can see context while painting, while compositing strictly inside the original inner mask.
 - **Constraints:** **Snap to edges** (snaps drags to neighboring segment edges), **Min / Max size**, and **Set ROI / Clear** (restricts tools and generators to a region of interest).
-- **Segments List:** Thumbnail, ID & name, shape kind, dimensions & pixel area, `Up ↑` / `Down ↓` z-order controls, **`Delete`** button (supports single or `Ctrl`/`Shift` multi-selection, `Del`/`Backspace` key on canvas or list, and right-click context menu; when deleting segments with replacement edits, lets you explicitly choose **Remove segment definition only (keep edited pixels)** vs **Discard replacement edit & delete segment**, both undoable with `Ctrl+Z` without ever erasing underlying image pixels), and status chips: `Draft · Exported · Edited · Replaced · Missing · Rejected`.
+- **Segments List:** Thumbnail, ID & name, shape kind, dimensions & pixel area, `Up ↑` / `Down ↓` z-order controls, **`Delete`** button (supports single or `Ctrl`/`Shift` multi-selection, `Del`/`Backspace` key on canvas or list, and right-click context menu; when deleting segments with replacement edits, lets you explicitly choose **Remove segment definition only (keep edited pixels)** vs **Discard replacement edit & delete segment**, both undoable with `Ctrl+Z` without ever erasing underlying image pixels), status chips (`Draft · Exported · Edited · Replaced · Missing · Rejected`), and a prominent **`Export all N pieces…`** button directly below the list to save every created piece PNG to a folder at once.
 
 ---
 

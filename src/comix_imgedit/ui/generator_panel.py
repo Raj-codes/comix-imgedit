@@ -44,11 +44,12 @@ class GeneratorDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Generate Partition Layout")
-        self.resize(440, 340)
+        self.resize(500, 355)
         self._canvas_w = max(1, int(canvas_w))
         self._canvas_h = max(1, int(canvas_h))
         self._active_roi = active_roi
         self._result_params: dict[str, Any] | None = None
+        self._export_after: bool = False
 
         self.setStyleSheet(
             "QDialog { background: #181a1e; color: #e5e7eb; }"
@@ -64,6 +65,9 @@ class GeneratorDialog(QDialog):
             "QPushButton#generateBtn { background: #2563eb; border-color: #3b82f6; "
             "color: #ffffff; }"
             "QPushButton#generateBtn:hover { background: #1d4ed8; }"
+            "QPushButton#generateExportBtn { background: #059669; border-color: #10b981; "
+            "color: #ffffff; }"
+            "QPushButton#generateExportBtn:hover { background: #047857; }"
         )
 
         root = QVBoxLayout(self)
@@ -199,8 +203,16 @@ class GeneratorDialog(QDialog):
         self.generate_btn.setDefault(True)
         self.generate_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.generate_btn.clicked.connect(self._on_accept)
+        self.generate_and_export_btn = QPushButton("Generate & Export All…")
+        self.generate_and_export_btn.setObjectName("generateExportBtn")
+        self.generate_and_export_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.generate_and_export_btn.setToolTip(
+            "Generate all tiles/segments and immediately export every piece PNG to a folder."
+        )
+        self.generate_and_export_btn.clicked.connect(self._on_accept_and_export)
         btn_row.addWidget(self.cancel_btn)
         btn_row.addWidget(self.generate_btn)
+        btn_row.addWidget(self.generate_and_export_btn)
         root.addLayout(btn_row)
 
         self._on_mode_changed(0)
@@ -251,11 +263,20 @@ class GeneratorDialog(QDialog):
     def result_params(self) -> dict[str, Any] | None:
         return self._result_params
 
+    def should_export_all(self) -> bool:
+        return self._export_after
+
     def _on_mode_changed(self, idx: int) -> None:
         self.param_stack.setCurrentIndex(idx)
         mode = str(self.mode_combo.itemData(idx))
         self.seed_spin.setEnabled(mode in {"bsp_rects", "jigsaw_grid"})
 
     def _on_accept(self) -> None:
+        self._export_after = False
+        self._result_params = self.get_params()
+        self.accept()
+
+    def _on_accept_and_export(self) -> None:
+        self._export_after = True
         self._result_params = self.get_params()
         self.accept()
