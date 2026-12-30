@@ -2229,7 +2229,8 @@ class DocumentController:
 
         cw, ch = self.manifest.canvas.width, self.manifest.canvas.height
         roi = params.get("roi")
-        start_seq = self.manifest.next_segment_seq
+        # Replacing the full layout starts numbering cleanly from s0001 (not the old tail counter)
+        start_seq = 1
         if generator_type == "grid_rows_cols":
             own, id_tbl, segs, masks, spec = generate_grid_rows_cols(
                 cw, ch, int(params["rows"]), int(params["cols"]), roi=roi, start_seq=start_seq
@@ -2281,6 +2282,16 @@ class DocumentController:
         self.ownership_map = own
         self.masks = dict(masks)
         self.patches = {}
+        # Remove stale piece/mask files from any previous discarded layout in this project_dir
+        if self.project_dir is not None:
+            for sub in ("pieces", "masks"):
+                sub_dir = self.project_dir / sub
+                if sub_dir.is_dir():
+                    for stale in sub_dir.glob("s*.png"):
+                        try:
+                            stale.unlink()
+                        except OSError:
+                            pass
         if self.base_raster is not None:
             for seg in segs:
                 self.patches[seg.id] = self.engine.extract_patch(

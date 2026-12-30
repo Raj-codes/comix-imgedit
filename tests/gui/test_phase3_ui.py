@@ -240,3 +240,44 @@ def test_export_all_pieces_button_in_inspector_and_generate_export_flow(
         assert (jig_dir / f"{seg.id.lower()}.mask.png").is_file()
     assert len(list(jig_dir.glob("s*.png"))) == 8
     assert len(list(jig_dir.glob("s*.mask.png"))) == 4
+
+
+def test_regenerate_layout_resets_segment_numbering_from_s0001(qtbot, tmp_path: Path) -> None:
+    img_path = _make_sample_png(tmp_path / "regen.png", 300, 240)
+    win = MainWindow(
+        engine=Engine(),
+        codec=Codec(),
+        store=ProjectStore(),
+        output_dir=tmp_path / "out",
+    )
+    qtbot.addWidget(win)
+    win.show()
+    win.open_image_path(img_path)
+
+    # First generation: 5x6 = 30 tiles (s0001 .. s0030)
+    segs1 = win.apply_generator_params("grid_rows_cols", rows=5, cols=6)
+    assert segs1 is not None
+    assert [s.id for s in segs1] == [f"s{i:04d}" for i in range(1, 31)]
+    assert win.controller.manifest is not None
+    assert win.controller.manifest.next_segment_seq == 31
+
+    # Export first layout so pieces/s0001..s0030.png exist on disk
+    first_export = tmp_path / "first_export"
+    assert win.export_all_to(first_export) is not None
+    assert win.controller.project_dir is not None
+    assert (win.controller.project_dir / "pieces" / "s0030.png").is_file()
+
+    # Regenerate a different layout: 4x5 = 20 tiles must restart at s0001 .. s0020
+    segs2 = win.apply_generator_params("grid_rows_cols", rows=4, cols=5)
+    assert segs2 is not None
+    assert [s.id for s in segs2] == [f"s{i:04d}" for i in range(1, 21)]
+    assert [s.name for s in segs2[:3]] == ["Grid 1", "Grid 2", "Grid 3"]
+    assert win.controller.manifest.next_segment_seq == 21
+    # Stale piece files from the discarded 30-tile layout are cleaned up
+    assert not (win.controller.project_dir / "pieces" / "s0030.png").exists()
+
+    # Regenerating again (e.g. jigsaw 2x2) also starts cleanly at s0001 .. s0004
+    segs3 = win.apply_generator_params("jigsaw_grid", rows=2, cols=2, seed=9, tab_ratio=0.2)
+    assert segs3 is not None
+    assert [s.id for s in segs3] == ["s0001", "s0002", "s0003", "s0004"]
+    assert win.controller.manifest.next_segment_seq == 5

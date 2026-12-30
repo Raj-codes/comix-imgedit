@@ -2852,6 +2852,9 @@ class MainWindow(QMainWindow):
         self, gen_type: str, **params
     ) -> list[SegmentRecord] | None:
         self.dismiss_error()
+        for watcher in self._piece_watchers.values():
+            watcher.stop()
+        self._piece_watchers.clear()
         try:
             segs = self.controller.apply_generator_layout(gen_type, **params)
         except ComixError as err:
