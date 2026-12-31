@@ -558,6 +558,41 @@ class DeleteSegmentsCommand:
         return r
 
 
+@dataclass(frozen=True)
+class TransformCanvasCommand:
+    """Undoable full-canvas lossless transform backed by content-addressed blobs."""
+
+    prev_blob_path: str
+    prev_sha256: str
+    new_blob_path: str
+    new_sha256: str
+    label: str = "Transform canvas"
+
+    @property
+    def description(self) -> str:
+        return self.label
+
+    def _apply_blob(self, doc: DocumentController, blob_path: str, sha: str) -> RectI | None:
+        assert doc.manifest is not None
+        assert doc.base_raster is not None
+        arr = doc.load_blob_patch(blob_path)
+        doc.base_raster = replace(doc.base_raster, data=arr)
+        if doc.manifest.base is not None:
+            doc.manifest.base = replace(doc.manifest.base, raster_sha256=sha)
+        doc._persist_base_raster_to_disk()
+        full_rect = doc.canvas_rect()
+        if full_rect is not None:
+            doc.refresh_composite_region(full_rect)
+        doc.persist_manifest()
+        return full_rect
+
+    def execute(self, doc: DocumentController) -> RectI | None:
+        return self._apply_blob(doc, self.new_blob_path, self.new_sha256)
+
+    def undo(self, doc: DocumentController) -> RectI | None:
+        return self._apply_blob(doc, self.prev_blob_path, self.prev_sha256)
+
+
 class UndoStack:
     """Command-pattern undo/redo stack holding lightweight metadata commands."""
 
@@ -2502,6 +2537,99 @@ class DocumentController:
             [s.id for s in self.manifest.segments],
             keep_replacement_pixels=keep_replacement_pixels,
         )
+
+    def replace_base_canvas_raster(
+        self,
+        new_raster: np.ndarray,
+        *,
+        label: str = "Transform canvas",
+    ) -> np.ndarray:
+        """Undoably replace the base canvas with an exact-same-size RGBA8 raster."""
+        self._require_open()
+        assert self.manifest is not None
+        assert self.project_dir is not None
+        if self.base_raster is None:
+            raise ComixError(
+                ErrorCode.E_CORRUPT_FILE,
+                "Applying a canvas transform requires a base image (unavailable in "
+                "base-free reconstruction mode).",
+            )
+        arr = np.ascontiguousarray(new_raster, dtype=np.uint8)
+        cw, ch = self.manifest.canvas.width, self.manifest.canvas.height
+        if arr.ndim != 3 or arr.shape[2] != 4 or (arr.shape[1], arr.shape[0]) != (cw, ch):
+            act_w = int(arr.shape[1]) if arr.ndim >= 2 else 0
+            act_h = int(arr.shape[0]) if arr.ndim >= 2 else 0
+            raise ComixError(
+                ErrorCode.E_SIZE_MISMATCH,
+                f"Transformed image is {act_w}x{act_h} px; open canvas expects {cw}x{ch} px. "
+                "Export as PNG instead, or open the external image as a new canvas.",
+                {
+                    "expected_width": cw,
+                    "expected_height": ch,
+                    "actual_width": act_w,
+                    "actual_height": act_h,
+                },
+            )
+
+        icc = self._current_icc_profile()
+        prev_arr = np.ascontiguousarray(self.base_raster.data, dtype=np.uint8)
+        prev_sha = self.engine.raster_sha256(prev_arr)
+        prev_blob = self.store.store_blob(self.project_dir, prev_arr, prev_sha, icc_profile=icc)
+        try:
+            prev_rel = prev_blob.relative_to(self.project_dir).as_posix()
+        except ValueError:
+            prev_rel = f"blobs/{prev_sha}.png"
+
+        new_sha = self.engine.raster_sha256(arr)
+        new_blob = self.store.store_blob(self.project_dir, arr, new_sha, icc_profile=icc)
+        try:
+            new_rel = new_blob.relative_to(self.project_dir).as_posix()
+        except ValueError:
+            new_rel = f"blobs/{new_sha}.png"
+
+        cmd = TransformCanvasCommand(
+            prev_blob_path=prev_rel,
+            prev_sha256=prev_sha,
+            new_blob_path=new_rel,
+            new_sha256=new_sha,
+            label=label,
+        )
+        self.undo_stack.push_and_execute(cmd, self)
+        assert self.composite_raster is not None
+        return self.composite_raster
+
+    def apply_obfuscate_to_canvas(
+        self,
+        config: Any,
+        *,
+        direction: str = "forward",
+    ) -> np.ndarray:
+        """Apply lossless Forward or Reverse obfuscation to the open canvas (undoable)."""
+        from comix_imgedit.core.obfuscate import (
+            ObfuscateConfig,
+            forward_obfuscate,
+            reverse_obfuscate,
+        )
+
+        self._require_open()
+        if self.base_raster is None:
+            raise ComixError(
+                ErrorCode.E_CORRUPT_FILE,
+                "Base image is required to apply obfuscation directly to the canvas.",
+            )
+        cfg = config if isinstance(config, ObfuscateConfig) else ObfuscateConfig.from_dict(config)
+        src = (
+            self.composite_raster
+            if self.composite_raster is not None
+            else self.base_raster.data
+        )
+        if direction == "reverse":
+            transformed = reverse_obfuscate(src, cfg)
+            lbl = f"Reverse obfuscate ({cfg.to_recipe_code()})"
+        else:
+            transformed = forward_obfuscate(src, cfg)
+            lbl = f"Forward obfuscate ({cfg.to_recipe_code()})"
+        return self.replace_base_canvas_raster(transformed, label=lbl)
 
     # --- Foreground Protection / Multi-Fog Masking workflows ---
 

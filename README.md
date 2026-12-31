@@ -61,6 +61,15 @@ $env:QT_QPA_PLATFORM = "offscreen"
 3. Choose aspect-ratio handling (**Fit** with Transparent/White/Black padding, **Fill / Crop** with Center/Top/Bottom/Left/Right anchor, or **Stretch**) and resampling (**Lanczos**, **Bicubic**, **Bilinear**, **Nearest**, **Box**), with live **Resized Output** / **Original | Resized** comparison and **Preview segment mask** overlay for curved shapes.
 4. Click **Save Resized PNG…** to write a lossless RGBA8 PNG locally, or click **Replace Selected Segment** to immediately insert the resized artwork into the original composition while preserving exact coordinates, shape, clipping mask, orientation, z-order, and `Ctrl+Z` / `Ctrl+Shift+Z` undo/redo.
 
+## Obfuscate / Reverse (Transform & Scramble)
+
+1. Switch to the **Obfuscate / Reverse** tab on the top bar (`Segments` | `Fog Mask` | `Segment Resizer` | `Obfuscate / Reverse`).
+2. Choose **Main Canvas** or **Load External Image…** (e.g., to reverse a newly sketched PNG from Krita), toggle **Vertical Flip** (on by default) / **Horizontal Flip**, and select a lossless color mapping:
+   - **RGB Channel Permutation (Preset):** 6 exact RGB permutations (`GBR`: `(R,G,B) → (G,B,R)` with exact inverse `BRG`, plus `GRB`, `RBG`, `BGR`, `RGB`).
+   - **Seeded XOR + Bit-Rotation** or **Seeded 0–255 Bijective LUT:** deterministic `SplitMix64` (or custom XOR/bit-rot key) per-channel bijections with zero value loss.
+3. Copy the compact **Recipe Code** (`CXOBF1:…`) or **Save JSON… / Load JSON…** to reuse the exact transform later on any external image. Alpha channel values stay untouched (spatially flipped alongside RGB only).
+4. Click **Export Obfuscated / Restored Lossless PNG…** (native canvas size, lossless RGBA8 + ICC) or **Apply to Main Canvas** (fully undoable with `Ctrl+Z` / `Ctrl+Shift+Z`).
+
 ## Documentation
 
 - User & Krita guide: [howtouse.md](howtouse.md)

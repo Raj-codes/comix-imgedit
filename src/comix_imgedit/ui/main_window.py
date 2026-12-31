@@ -60,6 +60,7 @@ from comix_imgedit.contracts import (
 from comix_imgedit.ui.dialogs import BatchSummaryDialog, ReconstructionDialog
 from comix_imgedit.ui.fog_panel import FogPanelWidget, FogReimportDialog
 from comix_imgedit.ui.inspector import DeleteSegmentsDialog, InspectorWidget
+from comix_imgedit.ui.obfuscate_tab import ObfuscateTabWidget
 from comix_imgedit.ui.replace_review import ReplaceReviewDialog
 from comix_imgedit.ui.segment_resizer import SegmentResizerWidget
 from comix_imgedit.ui.tool_icons import make_tool_icon
@@ -69,6 +70,7 @@ DEFAULT_OUTPUT_DIR = Path(r"B:\Graphics\Krita\comix-edit")
 _SETTINGS_ORG = "ComixFix"
 _SETTINGS_APP = "ComixImgEdit"
 _SETTINGS_KEY_OUTPUT_DIR = "output_dir"
+_SETTINGS_KEY_OBFUSCATE_RECIPE = "obfuscate_last_recipe"
 
 
 ERROR_ACTION_HINTS: dict[ErrorCode, str] = {
@@ -468,15 +470,27 @@ class MainWindow(QMainWindow):
             "Import an external image, resize to manual or selected segment dimensions, "
             "save lossless PNG, or replace the selected segment directly."
         )
+        self.mode_obfuscate_btn = QPushButton("Obfuscate / Reverse")
+        self.mode_obfuscate_btn.setObjectName("modeObfuscateBtn")
+        self.mode_obfuscate_btn.setIcon(make_tool_icon("mode_obfuscate", size=16))
+        self.mode_obfuscate_btn.setIconSize(QSize(16, 16))
+        self.mode_obfuscate_btn.setCheckable(True)
+        self.mode_obfuscate_btn.setToolTip(
+            "Lossless reversible vertical/horizontal flip and RGB color-channel switching "
+            "for unbiased external sketching and exact restoration."
+        )
         self.mode_group.addButton(self.mode_segments_btn)
         self.mode_group.addButton(self.mode_fog_btn)
         self.mode_group.addButton(self.mode_resizer_btn)
+        self.mode_group.addButton(self.mode_obfuscate_btn)
         self.mode_segments_btn.clicked.connect(lambda: self.set_workspace_mode("segments"))
         self.mode_fog_btn.clicked.connect(lambda: self.set_workspace_mode("fog"))
         self.mode_resizer_btn.clicked.connect(lambda: self.set_workspace_mode("resizer"))
+        self.mode_obfuscate_btn.clicked.connect(lambda: self.set_workspace_mode("obfuscate"))
         top_layout.addWidget(self.mode_segments_btn)
         top_layout.addWidget(self.mode_fog_btn)
         top_layout.addWidget(self.mode_resizer_btn)
+        top_layout.addWidget(self.mode_obfuscate_btn)
 
         top_layout.addStretch(1)
 
@@ -819,8 +833,30 @@ class MainWindow(QMainWindow):
         self.segment_resizer.segment_choice_changed.connect(self._on_resizer_segment_chosen)
         self.segment_resizer.resize_error.connect(self.show_comix_error)
 
+        self.obfuscate_tab = ObfuscateTabWidget()
+        self.obfuscate_tab.load_external_requested.connect(self._on_obfuscate_load_external_clicked)
+        self.obfuscate_tab.file_dropped.connect(self.load_obfuscate_external_image)
+        self.obfuscate_tab.export_png_requested.connect(self._on_obfuscate_export_clicked)
+        self.obfuscate_tab.apply_canvas_requested.connect(self.apply_obfuscate_to_main_canvas)
+        self.obfuscate_tab.save_preset_requested.connect(self._on_obfuscate_save_preset_clicked)
+        self.obfuscate_tab.load_preset_requested.connect(self._on_obfuscate_load_preset_clicked)
+        self.obfuscate_tab.config_changed.connect(self._on_obfuscate_config_changed)
+        self.obfuscate_tab.recipe_error.connect(self.show_comix_error)
+        self.obfuscate_tab.info_toast.connect(self.toast.show_toast)
+        saved_recipe = str(self._settings.value(_SETTINGS_KEY_OBFUSCATE_RECIPE, "") or "")
+        if saved_recipe:
+            try:
+                from comix_imgedit.core.obfuscate import ObfuscateConfig
+
+                self.obfuscate_tab.apply_config(
+                    ObfuscateConfig.from_recipe_code(saved_recipe), emit_signal=False
+                )
+            except ComixError:
+                pass
+
         self.workspace_stack.addWidget(self._canvas_workspace_widget)
         self.workspace_stack.addWidget(self.segment_resizer)
+        self.workspace_stack.addWidget(self.obfuscate_tab)
         self.workspace_stack.setCurrentWidget(self._canvas_workspace_widget)
 
         root_col.addWidget(self.workspace_stack, stretch=1)
@@ -875,7 +911,7 @@ class MainWindow(QMainWindow):
             self._tool_shortcuts[key_str] = sc
 
     def _on_tool_shortcut(self, tool: ViewportTool) -> None:
-        if self._workspace_mode == "resizer":
+        if self._workspace_mode in ("resizer", "obfuscate"):
             return
         if self._workspace_mode == "fog":
             if tool in self._fog_tool_button_map:
@@ -885,8 +921,8 @@ class MainWindow(QMainWindow):
                 self.set_active_tool(tool)
 
     def set_workspace_mode(self, mode: str) -> None:
-        """Switch between 'segments', 'fog' (Fog Mask), and 'resizer' (Segment Resizer)."""
-        if mode not in ("segments", "fog", "resizer"):
+        """Switch between 'segments', 'fog', 'resizer', and 'obfuscate'."""
+        if mode not in ("segments", "fog", "resizer", "obfuscate"):
             return
         if mode == self._workspace_mode:
             return
@@ -898,13 +934,21 @@ class MainWindow(QMainWindow):
         self._workspace_mode = mode
         is_fog = mode == "fog"
         is_resizer = mode == "resizer"
+        is_obfuscate = mode == "obfuscate"
         self.mode_segments_btn.setChecked(mode == "segments")
         self.mode_fog_btn.setChecked(is_fog)
         self.mode_resizer_btn.setChecked(is_resizer)
+        self.mode_obfuscate_btn.setChecked(is_obfuscate)
 
         if is_resizer:
             self.workspace_stack.setCurrentWidget(self.segment_resizer)
             self._sync_resizer_segments()
+            self._refresh_action_states()
+            return
+
+        if is_obfuscate:
+            self.workspace_stack.setCurrentWidget(self.obfuscate_tab)
+            self._sync_obfuscate_canvas()
             self._refresh_action_states()
             return
 
@@ -1481,6 +1525,9 @@ class MainWindow(QMainWindow):
                 self.import_resizer_folder(path)
             else:
                 self.import_resizer_image(path)
+            return
+        if self._workspace_mode == "obfuscate":
+            self.load_obfuscate_external_image(path)
             return
         if (
             self._workspace_mode == "segments"
@@ -2847,11 +2894,214 @@ class MainWindow(QMainWindow):
         )
         return seg
 
+    # --- Obfuscate / Reverse (Transform & Scramble) tab workflows ---
+
+    def _sync_obfuscate_canvas(self) -> None:
+        if not hasattr(self, "obfuscate_tab"):
+            return
+        if not self.controller.is_open or self.controller.manifest is None:
+            self.obfuscate_tab.sync_canvas_raster(None)
+            return
+        raster = (
+            self.controller.composite_raster
+            if self.controller.composite_raster is not None
+            else (self.controller.base_raster.data if self.controller.base_raster else None)
+        )
+        label = (
+            self.controller.manifest.base.source_filename
+            if (self.controller.manifest.base and self.controller.manifest.base.source_filename)
+            else "canvas"
+        )
+        self.obfuscate_tab.sync_canvas_raster(
+            raster,
+            label=label,
+            icc_profile=self.controller._current_icc_profile(),
+        )
+
+    def _on_obfuscate_config_changed(self, cfg: object) -> None:
+        from comix_imgedit.core.obfuscate import ObfuscateConfig
+
+        if isinstance(cfg, ObfuscateConfig):
+            self._settings.setValue(_SETTINGS_KEY_OBFUSCATE_RECIPE, cfg.to_recipe_code())
+
+    def load_obfuscate_external_image(
+        self,
+        path: Path | str,
+        *,
+        confirm_16bit_downconvert: bool = False,
+    ) -> bool:
+        """Load any external image into Obfuscate / Reverse (e.g. a Krita PNG to reverse)."""
+        self.dismiss_error()
+        src = Path(path)
+        try:
+            decoded = self.controller.codec.decode_image(
+                src, confirm_16bit_downconvert=confirm_16bit_downconvert
+            )
+        except ComixError as err:
+            self.show_comix_error(err)
+            return False
+        self.obfuscate_tab.set_external_image(decoded, src)
+        self.toast.show_toast(
+            f"Loaded {src.name} ({decoded.width}×{decoded.height} px) in Obfuscate / Reverse"
+        )
+        return True
+
+    def _on_obfuscate_load_external_clicked(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load External Image for Obfuscate / Reverse",
+            str(self._output_dir) if self._output_dir.exists() else "",
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)",
+        )
+        if not file_path:
+            return
+        try:
+            self.controller.codec.decode_image(Path(file_path))
+        except ComixError as err:
+            if err.code == ErrorCode.E_BIT_DEPTH:
+                ans = QMessageBox.question(
+                    self,
+                    "16-bit PNG Downconversion",
+                    f"{err.message}\n\nConvert 16-bit channels to 8-bit RGBA8 via rounding?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                )
+                if ans == QMessageBox.StandardButton.Yes:
+                    self.load_obfuscate_external_image(file_path, confirm_16bit_downconvert=True)
+                return
+        self.load_obfuscate_external_image(file_path)
+
+    def export_obfuscate_png_to(self, out_path: Path | str) -> Path | None:
+        """Export the live Forward or Reverse preview as a lossless native-resolution PNG."""
+        out_arr = self.obfuscate_tab.output_raster
+        if out_arr is None:
+            self.show_error(
+                "Load a main canvas or external image before exporting.",
+                ErrorCode.E_CORRUPT_FILE,
+            )
+            return None
+        self.dismiss_error()
+        target = Path(out_path)
+        try:
+            self.controller.codec.save_png(
+                out_arr,
+                target,
+                icc_profile=self.obfuscate_tab.active_icc_profile(),
+            )
+        except ComixError as err:
+            self.show_comix_error(err)
+            return None
+        h, w = out_arr.shape[:2]
+        tag = "restored" if self.obfuscate_tab.direction == "reverse" else "obfuscated"
+        self.toast.show_toast(f"Exported lossless {tag} PNG ({w}×{h} px) to {target.name}")
+        return target
+
+    def _on_obfuscate_export_clicked(self) -> None:
+        if self.obfuscate_tab.output_raster is None:
+            return
+        stem = self.obfuscate_tab.active_source_stem()
+        suffix = "restored" if self.obfuscate_tab.direction == "reverse" else "obfuscated"
+        default_out = str(self.ensure_output_dir() / f"{stem}_{suffix}.png")
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            f"Export {suffix.title()} Lossless PNG",
+            default_out,
+            "PNG Image (*.png)",
+        )
+        if file_path:
+            self.export_obfuscate_png_to(file_path)
+
+    def apply_obfuscate_to_main_canvas(self) -> bool:
+        """Apply current Obfuscate / Reverse output to the open main canvas (undoable)."""
+        if not self.controller.is_open:
+            self.show_error(
+                "Open a base image or project before applying to the main canvas.",
+                ErrorCode.E_UNKNOWN_ID,
+            )
+            return False
+        out_arr = self.obfuscate_tab.output_raster
+        if out_arr is None:
+            self.show_error(
+                "No transformed image available to apply.",
+                ErrorCode.E_CORRUPT_FILE,
+            )
+            return False
+        self.dismiss_error()
+        cfg = self.obfuscate_tab.current_config()
+        direction = self.obfuscate_tab.direction
+        lbl = f"{direction.title()} obfuscate ({cfg.to_recipe_code()})"
+        try:
+            self.controller.replace_base_canvas_raster(out_arr, label=lbl)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return False
+
+        if self.controller.composite_raster is not None:
+            self.viewport.set_raster(self.controller.composite_raster, fit=False)
+        self._sync_segments_ui()
+        self._sync_obfuscate_canvas()
+        self._refresh_action_states()
+        verb = "Restored" if direction == "reverse" else "Obfuscated"
+        self.toast.show_toast(
+            f"{verb} main canvas [{cfg.to_recipe_code()}] (Ctrl+Z to undo)"
+        )
+        return True
+
+    def save_obfuscate_preset_to(self, out_path: Path | str) -> Path | None:
+        from comix_imgedit.core.obfuscate import save_obfuscate_preset
+
+        self.dismiss_error()
+        try:
+            saved = save_obfuscate_preset(self.obfuscate_tab.current_config(), out_path)
+        except (ComixError, OSError) as err:
+            if isinstance(err, ComixError):
+                self.show_comix_error(err)
+            else:
+                self.show_error(f"Could not save preset: {err}")
+            return None
+        self.toast.show_toast(f"Saved transform recipe preset to {saved.name}")
+        return saved
+
+    def load_obfuscate_preset_from(self, preset_path: Path | str) -> bool:
+        from comix_imgedit.core.obfuscate import load_obfuscate_preset
+
+        self.dismiss_error()
+        try:
+            cfg = load_obfuscate_preset(preset_path)
+        except ComixError as err:
+            self.show_comix_error(err)
+            return False
+        self.obfuscate_tab.apply_config(cfg)
+        self.toast.show_toast(f"Loaded transform recipe {cfg.to_recipe_code()}")
+        return True
+
+    def _on_obfuscate_save_preset_clicked(self) -> None:
+        default_out = str(self.ensure_output_dir() / "obfuscate_recipe.json")
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Transform Recipe Preset (.json)",
+            default_out,
+            "JSON Preset (*.json)",
+        )
+        if file_path:
+            self.save_obfuscate_preset_to(file_path)
+
+    def _on_obfuscate_load_preset_clicked(self) -> None:
+        start_dir = str(self._output_dir) if self._output_dir.exists() else ""
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load Transform Recipe Preset (.json)",
+            start_dir,
+            "JSON Preset (*.json)",
+        )
+        if file_path:
+            self.load_obfuscate_preset_from(file_path)
+
     def _sync_segments_ui(self) -> None:
         if not self.controller.is_open or self.controller.manifest is None:
             self.viewport.set_segments([], None, masks={})
             self.inspector.refresh_segments([], selected_id=None, thumbnails={})
             self._sync_resizer_segments()
+            self._sync_obfuscate_canvas()
             return
 
         segs = self.controller.manifest.segments
@@ -2865,6 +3115,7 @@ class MainWindow(QMainWindow):
         self.inspector.set_roi_active(self.controller.roi)
         self.inspector.refresh_segments(segs, selected_id=self._selected_id, thumbnails=thumbs)
         self._sync_resizer_segments()
+        self._sync_obfuscate_canvas()
 
     def _on_generate_clicked(self) -> None:
         if not self.controller.is_open or self.controller.manifest is None:

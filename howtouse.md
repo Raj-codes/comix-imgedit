@@ -57,7 +57,7 @@
 | **Edit in Krita** | Export to the output folder, launch Krita with the piece, and watch for saves. |
 | **Replace…** | Pick an edited PNG for the selected segment and open **Replace review**. |
 | **Export image** | Export the full composited canvas as a lossless RGBA8 PNG (in Fog Mask mode, exports the reconstructed foreground + edited background). |
-| **Segments \| Fog Mask \| Segment Resizer** | Switch seamlessly between piece segmentation, Foreground Protection / Fog Masking, and the external-image Segment Resizer tab. |
+| **Segments \| Fog Mask \| Segment Resizer \| Obfuscate / Reverse** | Switch seamlessly between piece segmentation, Foreground Protection / Fog Masking, external-image Segment Resizer, and lossless Obfuscate / Reverse transforms. |
 | **Undo / Redo** | Reversible undo/redo (`Ctrl+Z` / `Ctrl+Shift+Z`, `Ctrl+Y`) for segment replacements, fog mask edits, and background reimports. |
 
 ### Secondary Bar (Project, Batch, Layouts & Output Folder)
@@ -145,6 +145,24 @@ Use the **Segment Resizer** tab when you want to import an external image (for e
 5. **Save or replace immediately:**
    - **Save Resized PNG…** saves a lossless RGBA8 PNG (preserving ICC profile) to your chosen folder/filename.
    - **Replace Selected Segment** immediately composites the resized image into the selected segment via the project's non-destructive undo stack — preserving exact coordinates, shape, clipping mask, orientation, z-order, and canvas resolution while leaving every surrounding pixel untouched (`Ctrl+Z` / `Ctrl+Shift+Z` to undo/redo; persists in `.cxproj` / `.cxpz`).
+
+---
+
+## 3.7. Obfuscate / Reverse (Transform & Scramble) Tab
+
+Use the **Obfuscate / Reverse** tab to losslessly flip and scramble an image's RGB channels for unbiased external sketching/painting (e.g., in Krita), then restore the exact original orientation and colors on either the same image or a newly edited external PNG:
+
+1. Click **Obfuscate / Reverse** on the top bar.
+2. **Choose input:** Use **Main Canvas** (synced with your open project) or click **Load External Image…** (or drag-and-drop any PNG/JPEG onto the preview canvas) — essential in **Reverse (Restore)** mode when reversing a newly edited PNG from Krita.
+3. **Choose direction:** Toggle **Apply (Forward)** to obfuscate, or **Reverse (Restore)** to invert the active recipe. The banner above the preview always shows the exact active recipe and inverse math.
+4. **Configure reversible transform:**
+   - **Flips:** **Vertical Flip** (checked by default) and/or **Horizontal Flip**.
+   - **Color Switching (alpha values preserved untouched, spatially flipped only):**
+     - **RGB Channel Permutation (Preset):** `GBR` `(R,G,B)→(G,B,R)` (inverse `BRG`), `BRG`, `GRB`, `RBG`, `BGR`, or `RGB`.
+     - **Seeded XOR + Bit-Rotation:** deterministic `SplitMix64` seed or optional custom XOR (`0–255`) + bit-rotation (`0–7`) keys per RGB channel.
+     - **Seeded 0–255 Bijective LUT:** deterministic `SplitMix64` per-channel 1-to-1 lookup table.
+5. **Save / reload recipes:** Click **Copy Recipe** (`CXOBF1:…`) / **Load Code**, or **Save JSON…** / **Load JSON…** to persist and reload your exact transform recipe later (the last-used recipe is also remembered automatically).
+6. **Export or apply:** Click **Export Obfuscated / Restored Lossless PNG…** (native resolution, zero interpolation, ICC preserved) or **Apply to Main Canvas** (100% undoable with `Ctrl+Z` / `Ctrl+Shift+Z`).
 
 ---
 

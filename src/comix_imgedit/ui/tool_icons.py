@@ -224,6 +224,22 @@ def _draw_tool_glyph(painter: QPainter, name: str, size: float, accent: QColor) 
         painter.drawLine(QPointF(s * 0.60, s * 0.22), QPointF(s * 0.78, s * 0.22))
         painter.drawLine(QPointF(s * 0.78, s * 0.22), QPointF(s * 0.78, s * 0.40))
 
+    elif name == "mode_obfuscate":
+        # Reversible vertical flip arrows + tri-channel RGB swap dots
+        painter.setPen(QPen(accent, lw * 0.95, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(s * 0.28, s * 0.18), QPointF(s * 0.28, s * 0.82))
+        painter.drawLine(QPointF(s * 0.16, s * 0.30), QPointF(s * 0.28, s * 0.18))
+        painter.drawLine(QPointF(s * 0.40, s * 0.30), QPointF(s * 0.28, s * 0.18))
+        painter.drawLine(QPointF(s * 0.16, s * 0.70), QPointF(s * 0.28, s * 0.82))
+        painter.drawLine(QPointF(s * 0.40, s * 0.70), QPointF(s * 0.28, s * 0.82))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#f87171"))
+        painter.drawEllipse(QPointF(s * 0.68, s * 0.28), s * 0.11, s * 0.11)
+        painter.setBrush(QColor("#34d399"))
+        painter.drawEllipse(QPointF(s * 0.80, s * 0.56), s * 0.11, s * 0.11)
+        painter.setBrush(QColor("#60a5fa"))
+        painter.drawEllipse(QPointF(s * 0.56, s * 0.66), s * 0.11, s * 0.11)
+
     elif name == "auto_mask":
         # Magic wand + sparkle
         painter.setPen(QPen(fg, lw * 1.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
