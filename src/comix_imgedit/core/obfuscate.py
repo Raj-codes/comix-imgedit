@@ -28,6 +28,7 @@ class ColorSwitchMode(StrEnum):
     """Lossless, bijective RGB color switching modes."""
 
     CHANNEL_PERMUTATION = "channel_permutation"
+    SEEDED_COLOR_SHIFT = "seeded_color_shift"
     SEEDED_XOR = "seeded_xor"
     SEEDED_LUT = "seeded_lut"
 
@@ -143,6 +144,27 @@ class ObfuscateConfig:
         rot_rgb = self.custom_bit_rot if self.custom_bit_rot is not None else derived_rot
         return xor_rgb, rot_rgb
 
+    def resolved_color_shift(self) -> tuple[tuple[int, int, int], tuple[bool, bool, bool]]:
+        """Return deterministic ``(offsets_rgb, invert_rgb)`` for ``SEEDED_COLOR_SHIFT``.
+
+        Guarantees that pure black ``(0,0,0)``, pure white ``(255,255,255)``, and every
+        neutral grey ``(g,g,g)`` map to vivid, mutually distinct chromatic colors while
+        keeping shading smooth and 100% bijectively reversible.
+        """
+        rng = SplitMix64(self.seed ^ 0xA5A55A5A)
+        inverts = (bool(rng.randint(0, 1)), bool(rng.randint(0, 1)), bool(rng.randint(0, 1)))
+        # Ensure at least one channel is inverted and at least one is non-inverted, or
+        # pick well-separated offsets on the 256-circle so R, G, B never collapse to grey.
+        o0 = rng.randint(24, 231)
+        o1 = (o0 + rng.randint(48, 120)) & 0xFF
+        o2 = (o1 + rng.randint(48, 120)) & 0xFF
+        # Shuffle channel assignment of the 3 separated offsets deterministically
+        offs = [o0, o1, o2]
+        for i in range(2, 0, -1):
+            j = rng.randint(0, i)
+            offs[i], offs[j] = offs[j], offs[i]
+        return (offs[0], offs[1], offs[2]), inverts
+
     def is_noop(self) -> bool:
         """Return True when the recipe performs no spatial flip and no color transform."""
         if self.flip_vertical or self.flip_horizontal:
@@ -168,7 +190,9 @@ class ObfuscateConfig:
         inv_perm = inverse_channel_permutation(self.channel_perm)
         if direction == "reverse":
             perm_s = f"RGB ← {self.channel_perm.value} (via {inv_perm.value})"
-            if self.color_mode == ColorSwitchMode.SEEDED_XOR:
+            if self.color_mode == ColorSwitchMode.SEEDED_COLOR_SHIFT:
+                col_s = f"Inv Full Color Randomize (seed {self.seed}) + {perm_s}"
+            elif self.color_mode == ColorSwitchMode.SEEDED_XOR:
                 xor_rgb, rot_rgb = self.resolved_xor_and_rot()
                 col_s = (
                     f"Inv XOR/Rot ({xor_rgb[0]:02X},{xor_rgb[1]:02X},{xor_rgb[2]:02X} / "
@@ -181,7 +205,9 @@ class ObfuscateConfig:
             return f"{col_s} · {flip_s}"
 
         perm_s = f"RGB → {self.channel_perm.value}"
-        if self.color_mode == ColorSwitchMode.SEEDED_XOR:
+        if self.color_mode == ColorSwitchMode.SEEDED_COLOR_SHIFT:
+            col_s = f"{perm_s} + Full Color Randomize (seed {self.seed})"
+        elif self.color_mode == ColorSwitchMode.SEEDED_XOR:
             xor_rgb, rot_rgb = self.resolved_xor_and_rot()
             col_s = (
                 f"{perm_s} + XOR/Rot ({xor_rgb[0]:02X},{xor_rgb[1]:02X},{xor_rgb[2]:02X} / "
@@ -199,6 +225,8 @@ class ObfuscateConfig:
         hf = "H1" if self.flip_horizontal else "H0"
         if self.color_mode == ColorSwitchMode.CHANNEL_PERMUTATION:
             return f"{RECIPE_PREFIX}:{vf}:{hf}:PERM:{self.channel_perm.value}"
+        if self.color_mode == ColorSwitchMode.SEEDED_COLOR_SHIFT:
+            return f"{RECIPE_PREFIX}:{vf}:{hf}:SHIFT:{self.channel_perm.value}:S{self.seed}"
         if self.color_mode == ColorSwitchMode.SEEDED_LUT:
             return f"{RECIPE_PREFIX}:{vf}:{hf}:LUT:{self.channel_perm.value}:S{self.seed}"
         # SEEDED_XOR
@@ -246,11 +274,11 @@ class ObfuscateConfig:
                 channel_perm=perm,
             )
 
-        if mode_tok == "LUT":
+        if mode_tok in {"LUT", "SHIFT"}:
             if len(parts) < 6 or not parts[5].startswith("S"):
                 raise ComixError(
                     ErrorCode.E_INVALID_GEOMETRY,
-                    f"Missing seed in LUT recipe code '{raw}'.",
+                    f"Missing seed in {mode_tok} recipe code '{raw}'.",
                 )
             try:
                 seed = int(parts[5][1:])
@@ -259,10 +287,15 @@ class ObfuscateConfig:
                     ErrorCode.E_INVALID_GEOMETRY,
                     f"Invalid seed '{parts[5]}' in recipe code.",
                 ) from exc
+            cmode = (
+                ColorSwitchMode.SEEDED_COLOR_SHIFT
+                if mode_tok == "SHIFT"
+                else ColorSwitchMode.SEEDED_LUT
+            )
             return cls(
                 flip_vertical=flip_v,
                 flip_horizontal=flip_h,
-                color_mode=ColorSwitchMode.SEEDED_LUT,
+                color_mode=cmode,
                 channel_perm=perm,
                 seed=seed,
             )
@@ -449,6 +482,24 @@ def _build_xor_rot_luts(
     return fwd_luts, inv_luts
 
 
+def _build_color_shift_luts(
+    offsets_rgb: tuple[int, int, int],
+    inverts_rgb: tuple[bool, bool, bool],
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Build exact 256-entry LUTs for per-channel invert + modular offset and their inverses."""
+    vals = np.arange(256, dtype=np.uint16)
+    fwd_luts: list[np.ndarray] = []
+    inv_luts: list[np.ndarray] = []
+    for ch in range(3):
+        v = (255 - vals) if inverts_rgb[ch] else vals
+        fwd = ((v + int(offsets_rgb[ch])) & 0xFF).astype(np.uint8)
+        inv = np.empty(256, dtype=np.uint8)
+        inv[fwd] = np.arange(256, dtype=np.uint8)
+        fwd_luts.append(fwd)
+        inv_luts.append(inv)
+    return fwd_luts, inv_luts
+
+
 def forward_obfuscate(img: np.ndarray, config: ObfuscateConfig) -> np.ndarray:
     """Apply lossless forward flip + RGB color transform (alpha channel untouched)."""
     channels = _validate_image_array(img)
@@ -469,7 +520,12 @@ def forward_obfuscate(img: np.ndarray, config: ObfuscateConfig) -> np.ndarray:
         out[..., :3] = rgb[..., perm_idx]
 
     # 3. Optional per-channel bijective 0..255 value transform on RGB only
-    if config.color_mode == ColorSwitchMode.SEEDED_XOR:
+    if config.color_mode == ColorSwitchMode.SEEDED_COLOR_SHIFT:
+        offs, invs = config.resolved_color_shift()
+        fwd_luts, _ = _build_color_shift_luts(offs, invs)
+        for ch in range(3):
+            out[..., ch] = fwd_luts[ch][out[..., ch]]
+    elif config.color_mode == ColorSwitchMode.SEEDED_XOR:
         xor_rgb, rot_rgb = config.resolved_xor_and_rot()
         fwd_luts, _ = _build_xor_rot_luts(xor_rgb, rot_rgb)
         for ch in range(3):
@@ -489,7 +545,12 @@ def reverse_obfuscate(img: np.ndarray, config: ObfuscateConfig) -> np.ndarray:
     out = np.ascontiguousarray(img.copy(), dtype=np.uint8)
 
     # 1. Exact inverse of per-channel bijective 0..255 value transform (RGB only)
-    if config.color_mode == ColorSwitchMode.SEEDED_XOR:
+    if config.color_mode == ColorSwitchMode.SEEDED_COLOR_SHIFT:
+        offs, invs = config.resolved_color_shift()
+        _, inv_luts = _build_color_shift_luts(offs, invs)
+        for ch in range(3):
+            out[..., ch] = inv_luts[ch][out[..., ch]]
+    elif config.color_mode == ColorSwitchMode.SEEDED_XOR:
         xor_rgb, rot_rgb = config.resolved_xor_and_rot()
         _, inv_luts = _build_xor_rot_luts(xor_rgb, rot_rgb)
         for ch in range(3):

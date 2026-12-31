@@ -159,6 +159,7 @@ Use the **Obfuscate / Reverse** tab to losslessly flip and scramble an image's R
    - **Flips:** **Vertical Flip** (checked by default) and/or **Horizontal Flip**.
    - **Color Switching (alpha values preserved untouched, spatially flipped only):**
      - **RGB Channel Permutation (Preset):** `GBR` `(R,G,B)→(G,B,R)` (inverse `BRG`), `BRG`, `GRB`, `RBG`, `BGR`, or `RGB`.
+     - **Full Color Randomize (Smooth · White/Black/Grey):** deterministic `SplitMix64` per-channel invert + separated offset shift — remaps white, black, every shade of grey, and all colors into vivid randomized hues while keeping strokes smooth and 100% reversible (live neutral color readout included).
      - **Seeded XOR + Bit-Rotation:** deterministic `SplitMix64` seed or optional custom XOR (`0–255`) + bit-rotation (`0–7`) keys per RGB channel.
      - **Seeded 0–255 Bijective LUT:** deterministic `SplitMix64` per-channel 1-to-1 lookup table.
 5. **Save / reload recipes:** Click **Copy Recipe** (`CXOBF1:…`) / **Load Code**, or **Save JSON…** / **Load JSON…** to persist and reload your exact transform recipe later (the last-used recipe is also remembered automatically).

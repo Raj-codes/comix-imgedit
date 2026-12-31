@@ -66,6 +66,7 @@ $env:QT_QPA_PLATFORM = "offscreen"
 1. Switch to the **Obfuscate / Reverse** tab on the top bar (`Segments` | `Fog Mask` | `Segment Resizer` | `Obfuscate / Reverse`).
 2. Choose **Main Canvas** or **Load External Image…** (e.g., to reverse a newly sketched PNG from Krita), toggle **Vertical Flip** (on by default) / **Horizontal Flip**, and select a lossless color mapping:
    - **RGB Channel Permutation (Preset):** 6 exact RGB permutations (`GBR`: `(R,G,B) → (G,B,R)` with exact inverse `BRG`, plus `GRB`, `RBG`, `BGR`, `RGB`).
+   - **Full Color Randomize (Smooth · White/Black/Grey):** deterministic per-channel invert + separated modular shift (`SplitMix64`) that randomizes **every** color—including pure white, pure black, and all greys—into vivid chromatic colors while keeping forms smooth and 100% lossless.
    - **Seeded XOR + Bit-Rotation** or **Seeded 0–255 Bijective LUT:** deterministic `SplitMix64` (or custom XOR/bit-rot key) per-channel bijections with zero value loss.
 3. Copy the compact **Recipe Code** (`CXOBF1:…`) or **Save JSON… / Load JSON…** to reuse the exact transform later on any external image. Alpha channel values stay untouched (spatially flipped alongside RGB only).
 4. Click **Export Obfuscated / Restored Lossless PNG…** (native canvas size, lossless RGBA8 + ICC) or **Apply to Main Canvas** (fully undoable with `Ctrl+Z` / `Ctrl+Shift+Z`).

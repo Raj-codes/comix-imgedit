@@ -418,10 +418,14 @@ class ObfuscateTabWidget(QWidget):
             "RGB Channel Permutation (Preset)", ColorSwitchMode.CHANNEL_PERMUTATION.value
         )
         self.color_mode_combo.addItem(
+            "Full Color Randomize (Smooth · White/Black/Grey)",
+            ColorSwitchMode.SEEDED_COLOR_SHIFT.value,
+        )
+        self.color_mode_combo.addItem(
             "Seeded XOR + Bit-Rotation (Reversible)", ColorSwitchMode.SEEDED_XOR.value
         )
         self.color_mode_combo.addItem(
-            "Seeded 0–255 Bijective LUT (Reversible)", ColorSwitchMode.SEEDED_LUT.value
+            "Seeded 0–255 Bijective LUT (Max Scramble)", ColorSwitchMode.SEEDED_LUT.value
         )
         self.color_mode_combo.currentIndexChanged.connect(self._on_config_ui_changed)
         cl.addWidget(self.color_mode_combo)
@@ -508,6 +512,12 @@ class ObfuscateTabWidget(QWidget):
         cx_v.addWidget(self.derived_key_label)
 
         seed_v.addWidget(self.custom_xor_container)
+
+        self.neutral_swatch_label = QLabel("")
+        self.neutral_swatch_label.setWordWrap(True)
+        self.neutral_swatch_label.setStyleSheet("color: #94a3b8; font-size: 10px;")
+        seed_v.addWidget(self.neutral_swatch_label)
+
         cl.addWidget(self.seed_container)
         rc.addWidget(col_card)
 
@@ -796,10 +806,15 @@ class ObfuscateTabWidget(QWidget):
 
     def _refresh_config_visibility(self) -> None:
         mode = ColorSwitchMode(str(self.color_mode_combo.currentData() or "channel_permutation"))
-        is_seeded = mode in (ColorSwitchMode.SEEDED_XOR, ColorSwitchMode.SEEDED_LUT)
+        is_seeded = mode in (
+            ColorSwitchMode.SEEDED_COLOR_SHIFT,
+            ColorSwitchMode.SEEDED_XOR,
+            ColorSwitchMode.SEEDED_LUT,
+        )
         is_xor = mode == ColorSwitchMode.SEEDED_XOR
         self.seed_container.setVisible(is_seeded)
         self.custom_xor_container.setVisible(is_xor)
+        self.neutral_swatch_label.setVisible(is_seeded)
 
         custom_on = is_xor and self.custom_xor_check.isChecked()
         for sp in (
@@ -849,6 +864,28 @@ class ObfuscateTabWidget(QWidget):
             self.derived_key_label.setText(
                 f"Active key: XOR ({xor_rgb[0]:02X}, {xor_rgb[1]:02X}, {xor_rgb[2]:02X}) · "
                 f"Bit-rot ({rot_rgb[0]}, {rot_rgb[1]}, {rot_rgb[2]})"
+            )
+        if cfg.color_mode in (
+            ColorSwitchMode.SEEDED_COLOR_SHIFT,
+            ColorSwitchMode.SEEDED_XOR,
+            ColorSwitchMode.SEEDED_LUT,
+        ):
+            probe = np.array([[[0, 0, 0], [128, 128, 128], [255, 255, 255]]], dtype=np.uint8)
+            probe_cfg = ObfuscateConfig(
+                flip_vertical=False,
+                flip_horizontal=False,
+                color_mode=cfg.color_mode,
+                channel_perm=cfg.channel_perm,
+                seed=cfg.seed,
+                custom_xor_rgb=cfg.custom_xor_rgb,
+                custom_bit_rot=cfg.custom_bit_rot,
+            )
+            mapped = forward_obfuscate(probe, probe_cfg)[0]
+            bk = f"#{mapped[0, 0]:02X}{mapped[0, 1]:02X}{mapped[0, 2]:02X}"
+            gy = f"#{mapped[1, 0]:02X}{mapped[1, 1]:02X}{mapped[1, 2]:02X}"
+            wh = f"#{mapped[2, 0]:02X}{mapped[2, 1]:02X}{mapped[2, 2]:02X}"
+            self.neutral_swatch_label.setText(
+                f"Neutrals mapped → Black: {bk} · Grey: {gy} · White: {wh}"
             )
 
         is_rev = self._direction == "reverse"

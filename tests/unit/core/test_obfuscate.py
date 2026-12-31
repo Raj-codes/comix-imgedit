@@ -100,6 +100,13 @@ def test_roundtrip_all_permutations_and_flips_rgba_and_rgb(
     [
         ObfuscateConfig(
             flip_vertical=True,
+            flip_horizontal=False,
+            color_mode=ColorSwitchMode.SEEDED_COLOR_SHIFT,
+            channel_perm=ChannelPermutation.GBR,
+            seed=20261231,
+        ),
+        ObfuscateConfig(
+            flip_vertical=True,
             flip_horizontal=True,
             color_mode=ColorSwitchMode.SEEDED_XOR,
             channel_perm=ChannelPermutation.GBR,
@@ -191,6 +198,13 @@ def test_recipe_code_and_json_preset_roundtrip(tmp_path: Path) -> None:
             channel_perm=ChannelPermutation.BGR,
             seed=998877,
         ),
+        ObfuscateConfig(
+            flip_vertical=True,
+            flip_horizontal=False,
+            color_mode=ColorSwitchMode.SEEDED_COLOR_SHIFT,
+            channel_perm=ChannelPermutation.GBR,
+            seed=424242,
+        ),
     ]
     for idx, cfg in enumerate(configs):
         code = cfg.to_recipe_code()
@@ -205,3 +219,26 @@ def test_recipe_code_and_json_preset_roundtrip(tmp_path: Path) -> None:
     with pytest.raises(ComixError) as exc:
         ObfuscateConfig.from_recipe_code("BAD_PREFIX:V1:H0:PERM:GBR")
     assert exc.value.code == ErrorCode.E_INVALID_GEOMETRY
+
+
+def test_full_color_randomize_remaps_white_black_and_greys_to_chromatic_colors() -> None:
+    neutrals = np.array(
+        [[[0, 0, 0, 255], [64, 64, 64, 255], [128, 128, 128, 128], [255, 255, 255, 0]]],
+        dtype=np.uint8,
+    )
+    for seed in (0, 1, 42, 20261231, 999999):
+        cfg = ObfuscateConfig(
+            flip_vertical=False,
+            flip_horizontal=False,
+            color_mode=ColorSwitchMode.SEEDED_COLOR_SHIFT,
+            channel_perm=ChannelPermutation.GBR,
+            seed=seed,
+        )
+        fwd = forward_obfuscate(neutrals, cfg)
+        # Every neutral (black, dark grey, mid grey, white) must become non-grey (R,G,B not equal)
+        for px in fwd[0]:
+            assert not (px[0] == px[1] == px[2]), f"Neutral stayed grey for seed={seed}: {px}"
+        # Alpha strictly preserved
+        assert np.array_equal(fwd[..., 3], neutrals[..., 3])
+        # Exact round-trip identity
+        assert np.array_equal(reverse_obfuscate(fwd, cfg), neutrals)
