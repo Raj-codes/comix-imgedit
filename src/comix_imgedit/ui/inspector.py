@@ -189,6 +189,7 @@ class InspectorWidget(QWidget):
     duplicate_requested = Signal(str)
     segment_selected = Signal(str)
     delete_requested = Signal(object)
+    delete_all_requested = Signal()
     export_all_requested = Signal()
     z_order_changed = Signal(str, int)
     feather_changed = Signal(str, bool, int)
@@ -463,6 +464,10 @@ class InspectorWidget(QWidget):
         self.segment_list.installEventFilter(self)
         root.addWidget(self.segment_list, stretch=1)
 
+        seg_footer_row = QHBoxLayout()
+        seg_footer_row.setContentsMargins(0, 0, 0, 0)
+        seg_footer_row.setSpacing(6)
+
         self.export_all_segments_btn = QPushButton("Export all pieces…")
         self.export_all_segments_btn.setObjectName("exportAllSegmentsBtn")
         self.export_all_segments_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -471,12 +476,32 @@ class InspectorWidget(QWidget):
         )
         self.export_all_segments_btn.setStyleSheet(
             "QPushButton { background: #059669; color: #ffffff; border: 1px solid #10b981; "
-            "border-radius: 5px; padding: 6px 10px; font-size: 12px; font-weight: 600; }"
+            "border-radius: 5px; padding: 6px 8px; font-size: 12px; font-weight: 600; }"
             "QPushButton:hover:enabled { background: #047857; }"
             "QPushButton:disabled { background: #1f2228; color: #6b7280; border-color: #2d313b; }"
         )
         self.export_all_segments_btn.clicked.connect(self.export_all_requested.emit)
-        root.addWidget(self.export_all_segments_btn)
+
+        self.delete_all_segs_btn = QPushButton("Delete all…")
+        self.delete_all_segs_btn.setObjectName("deleteAllSegmentsBtn")
+        self.delete_all_segs_btn.setIcon(make_tool_icon("clear", size=12))
+        self.delete_all_segs_btn.setIconSize(QSize(12, 12))
+        self.delete_all_segs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.delete_all_segs_btn.setToolTip(
+            "Delete all segments at once — choose to keep edited/replaced pixels "
+            "or revert back to original (Ctrl+Z undoable)"
+        )
+        self.delete_all_segs_btn.setStyleSheet(
+            "QPushButton { background: #3b181c; color: #fecaca; border: 1px solid #7f1d1d; "
+            "border-radius: 5px; padding: 6px 8px; font-size: 12px; font-weight: 600; }"
+            "QPushButton:hover:enabled { background: #5c1f25; border-color: #b91c1c; }"
+            "QPushButton:disabled { background: #1f2228; color: #6b7280; border-color: #2d313b; }"
+        )
+        self.delete_all_segs_btn.clicked.connect(self.delete_all_requested.emit)
+
+        seg_footer_row.addWidget(self.export_all_segments_btn, stretch=3)
+        seg_footer_row.addWidget(self.delete_all_segs_btn, stretch=2)
+        root.addLayout(seg_footer_row)
 
         self._update_enabled_state()
 
@@ -502,15 +527,27 @@ class InspectorWidget(QWidget):
             self.delete_requested.emit(ids)
 
     def _on_list_context_menu(self, pos) -> None:
-        ids = self.selected_segment_ids()
-        if not ids:
+        if self._segment_count <= 0:
             return
+        ids = self.selected_segment_ids()
         menu = QMenu(self)
-        lbl = f"Delete {len(ids)} selected segments…" if len(ids) > 1 else f"Delete '{ids[0]}'…"
-        act = menu.addAction(lbl)
+        act_sel = None
+        if ids:
+            lbl = (
+                f"Delete {len(ids)} selected segments…"
+                if len(ids) > 1
+                else f"Delete '{ids[0]}'…"
+            )
+            act_sel = menu.addAction(lbl)
+        if act_sel is not None:
+            menu.addSeparator()
+        act_all = menu.addAction(f"Delete all {self._segment_count} segments…")
         chosen = menu.exec(self.segment_list.viewport().mapToGlobal(pos))
-        if chosen == act:
-            self.delete_requested.emit(ids)
+        if chosen is not None:
+            if chosen == act_sel and ids:
+                self.delete_requested.emit(ids)
+            elif chosen == act_all:
+                self.delete_all_requested.emit()
 
     def eventFilter(self, obj, event) -> bool:  # type: ignore[override]
         if obj is self.segment_list and event.type() == QEvent.Type.KeyPress:
@@ -737,6 +774,7 @@ class InspectorWidget(QWidget):
 
         has_any_segs = self._document_open and self._segment_count > 0
         self.export_all_segments_btn.setEnabled(has_any_segs)
+        self.delete_all_segs_btn.setEnabled(has_any_segs)
         if self._segment_count > 0:
             noun = "piece" if self._segment_count == 1 else "pieces"
             self.export_all_segments_btn.setText(f"Export all {self._segment_count} {noun}…")
@@ -794,20 +832,25 @@ class InspectorWidget(QWidget):
 
 
 class DeleteSegmentsDialog(QDialog):
-    """Explicit choice dialog when deleting segment(s) that contain replacement edits."""
+    """Explicit choice dialog when deleting segment(s) or clearing an entire segment layout."""
 
     def __init__(
         self,
         *,
         total_count: int,
         replaced_ids: list[str],
+        delete_all: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.choice: str | None = None  # "keep" | "discard" | None
-        self.setWindowTitle("Delete Segment(s) with Replacement Edits")
+        self.setWindowTitle(
+            "Delete All Segments"
+            if delete_all
+            else "Delete Segment(s) with Replacement Edits"
+        )
         self.setModal(True)
-        self.setMinimumWidth(460)
+        self.setMinimumWidth(480)
         self.setStyleSheet(
             "QDialog { background: #181a1e; color: #e5e7eb; }"
             "QLabel { color: #d1d5db; font-size: 12px; }"
@@ -826,21 +869,45 @@ class DeleteSegmentsDialog(QDialog):
         if len(replaced_ids) > 6:
             ids_str += f" (+{len(replaced_ids) - 6} more)"
 
-        msg = QLabel(
-            f"You are deleting <b>{total_count}</b> segment(s), including "
-            f"<b>{len(replaced_ids)}</b> with replacement edits ({ids_str}).<br><br>"
-            "Choose how to handle the replaced pixels (both options are undoable with Ctrl+Z "
-            "and never erase pixels from the underlying image):"
-        )
+        if delete_all and replaced_ids:
+            msg_html = (
+                f"You are deleting <b>all {total_count}</b> segment(s), including "
+                f"<b>{len(replaced_ids)}</b> replaced segment(s) ({ids_str}).<br><br>"
+                "Choose what to do with the replaced image edits "
+                "(both options are undoable with Ctrl+Z):"
+            )
+            keep_label = "Delete segment layout only (keep edited/replaced image)"
+            discard_label = "Delete segment layout & revert replaced segments to original"
+        elif delete_all:
+            msg_html = (
+                f"Delete <b>all {total_count}</b> segment(s) from this layout?<br><br>"
+                "The image itself will remain unchanged (undoable with Ctrl+Z)."
+            )
+            keep_label = ""
+            discard_label = f"Delete all {total_count} segment(s) (keep image)"
+        else:
+            msg_html = (
+                f"You are deleting <b>{total_count}</b> segment(s), including "
+                f"<b>{len(replaced_ids)}</b> with replacement edits ({ids_str}).<br><br>"
+                "Choose how to handle the replaced pixels (both options are undoable with Ctrl+Z "
+                "and never erase pixels from the underlying image):"
+            )
+            keep_label = "Remove segment definition only (keep edited pixels)"
+            discard_label = "Discard replacement edit & delete segment"
+
+        msg = QLabel(msg_html)
         msg.setWordWrap(True)
         root.addWidget(msg)
 
-        self.keep_btn = QPushButton("Remove segment definition only (keep edited pixels)")
+        self.keep_btn = QPushButton(keep_label)
         self.keep_btn.setObjectName("keepBtn")
         self.keep_btn.clicked.connect(self._choose_keep)
-        root.addWidget(self.keep_btn)
+        if keep_label:
+            root.addWidget(self.keep_btn)
+        else:
+            self.keep_btn.setVisible(False)
 
-        self.discard_btn = QPushButton("Discard replacement edit & delete segment")
+        self.discard_btn = QPushButton(discard_label)
         self.discard_btn.setObjectName("discardBtn")
         self.discard_btn.clicked.connect(self._choose_discard)
         root.addWidget(self.discard_btn)

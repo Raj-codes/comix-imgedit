@@ -770,6 +770,7 @@ class MainWindow(QMainWindow):
         self.inspector.duplicate_requested.connect(self._on_inspector_duplicate_requested)
         self.inspector.segment_selected.connect(self._on_segment_selected)
         self.inspector.delete_requested.connect(self._on_inspector_delete_requested)
+        self.inspector.delete_all_requested.connect(self._on_inspector_delete_all_requested)
         self.inspector.export_all_requested.connect(self._on_export_all_clicked)
         self.inspector.z_order_changed.connect(self._on_inspector_z_order_changed)
         self.inspector.feather_changed.connect(self._on_inspector_feather_changed)
@@ -2389,14 +2390,37 @@ class MainWindow(QMainWindow):
     def _on_inspector_delete_requested(self, seg_ids: list[str]) -> None:
         self.delete_segments_by_ids(seg_ids)
 
+    def _on_inspector_delete_all_requested(self) -> None:
+        self.delete_all_segments()
+
     def _on_canvas_segment_delete(self, seg_id: str) -> None:
         self.delete_segments_by_ids([seg_id])
+
+    def delete_all_segments(
+        self,
+        *,
+        keep_replacement_pixels: bool | None = None,
+    ) -> list[str]:
+        """Delete all segments at once, choosing to keep edited pixels or revert to original."""
+        if (
+            not self.controller.is_open
+            or self.controller.manifest is None
+            or not self.controller.manifest.segments
+        ):
+            return []
+        all_ids = [s.id for s in self.controller.manifest.segments]
+        return self.delete_segments_by_ids(
+            all_ids,
+            keep_replacement_pixels=keep_replacement_pixels,
+            delete_all=True,
+        )
 
     def delete_segments_by_ids(
         self,
         seg_ids: list[str],
         *,
         keep_replacement_pixels: bool | None = None,
+        delete_all: bool = False,
     ) -> list[str]:
         """Delete one or more segments with explicit handling when replacements exist."""
         if not self.controller.is_open or self.controller.manifest is None or not seg_ids:
@@ -2416,10 +2440,11 @@ class MainWindow(QMainWindow):
         keep_flag = False
         if keep_replacement_pixels is not None:
             keep_flag = bool(keep_replacement_pixels)
-        elif replaced_ids:
+        elif replaced_ids or delete_all:
             dlg = DeleteSegmentsDialog(
                 total_count=len(valid_segs),
                 replaced_ids=replaced_ids,
+                delete_all=delete_all,
                 parent=self,
             )
             if dlg.exec() != int(QDialog.DialogCode.Accepted) or dlg.choice is None:
@@ -2447,10 +2472,21 @@ class MainWindow(QMainWindow):
             self.viewport.set_raster(self.controller.composite_raster, fit=False)
         self._sync_segments_ui()
         self._refresh_action_states()
-        mode_note = " (kept edited pixels)" if (replaced_ids and keep_flag) else ""
-        self.toast.show_toast(
-            f"Deleted {len(removed)} segment(s){mode_note} (Ctrl+Z to undo)"
-        )
+        if delete_all:
+            if replaced_ids and keep_flag:
+                mode_note = " (kept edited/replaced image)"
+            elif replaced_ids:
+                mode_note = " (reverted replaced segments to original)"
+            else:
+                mode_note = ""
+            self.toast.show_toast(
+                f"Deleted all {len(removed)} segment(s){mode_note} (Ctrl+Z to undo)"
+            )
+        else:
+            mode_note = " (kept edited pixels)" if (replaced_ids and keep_flag) else ""
+            self.toast.show_toast(
+                f"Deleted {len(removed)} segment(s){mode_note} (Ctrl+Z to undo)"
+            )
         return removed
 
     def _on_segment_selected(self, seg_id: str) -> None:

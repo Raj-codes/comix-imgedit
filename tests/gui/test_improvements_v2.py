@@ -371,3 +371,102 @@ def test_segment_deletion_individual_multi_keep_vs_discard_undo_and_persist(
     qtbot.addWidget(dlg2)
     dlg2.discard_btn.click()
     assert dlg2.choice == "discard"
+
+
+def test_delete_all_segments_keep_edited_vs_revert_original_and_undo(
+    qtbot, tmp_path: Path
+) -> None:
+    base_path = tmp_path / "grid_del_all.png"
+    base_arr = _make_unique_canvas(base_path, 200, 160)
+    codec = Codec()
+    engine = Engine()
+
+    win = MainWindow(
+        engine=engine, codec=codec, store=ProjectStore(), output_dir=tmp_path / "out"
+    )
+    qtbot.addWidget(win)
+    win.show()
+    assert win.open_image_path(base_path)
+
+    # Disabled when 0 segments exist
+    assert win.inspector.delete_all_segs_btn.isEnabled() is False
+
+    # Generate a 2x2 partition layout (4 segments) and replace 2 tiles
+    segs = win.apply_generator_params("grid_rows_cols", rows=2, cols=2)
+    assert segs is not None and len(segs) == 4
+    assert win.inspector.delete_all_segs_btn.isEnabled() is True
+    assert win.controller.manifest is not None
+    assert win.controller.manifest.mode == "partition"
+
+    b0 = segs[0].bbox
+    b3 = segs[3].bbox
+    patch0 = np.full((b0.h, b0.w, 4), [245, 50, 70, 255], dtype=np.uint8)
+    patch3 = np.full((b3.h, b3.w, 4), [40, 210, 235, 255], dtype=np.uint8)
+    win.controller.apply_batch_replace(
+        {
+            segs[0].id: (patch0, "s0001.png"),
+            segs[3].id: (patch3, "s0004.png"),
+        }
+    )
+    win._sync_segments_ui()
+    comp_with_edits = win.controller.composite_raster.copy()
+
+    # Option 1: Delete segment layout ONLY (keep edited/replaced image)
+    removed_keep = win.delete_all_segments(keep_replacement_pixels=True)
+    assert len(removed_keep) == 4
+    assert len(win.controller.manifest.segments) == 0
+    assert win.controller.manifest.mode == "patch"
+    assert win.controller.ownership_map is None
+    assert win.controller.manifest.next_segment_seq == 1
+    assert win.inspector.delete_all_segs_btn.isEnabled() is False
+    # Edited/replaced pixels remain intact on canvas!
+    assert engine.rasters_equal(win.controller.composite_raster, comp_with_edits, "strict")
+
+    # Single Ctrl+Z restores entire 4-segment partition layout + ownership map + original base!
+    assert win.perform_undo() is True
+    assert len(win.controller.manifest.segments) == 4
+    assert win.controller.manifest.mode == "partition"
+    assert win.controller.ownership_map is not None
+    assert engine.rasters_equal(win.controller.base_raster.data, base_arr, "strict")
+    assert engine.rasters_equal(win.controller.composite_raster, comp_with_edits, "strict")
+
+    # Option 2: Delete segment layout AND revert replaced segments back to original
+    removed_revert = win.delete_all_segments(keep_replacement_pixels=False)
+    assert len(removed_revert) == 4
+    assert len(win.controller.manifest.segments) == 0
+    assert win.controller.manifest.mode == "patch"
+    assert win.controller.ownership_map is None
+    assert win.controller.manifest.next_segment_seq == 1
+    # Canvas strictly reverts to the exact original untouched image!
+    assert engine.rasters_equal(win.controller.composite_raster, base_arr, "strict")
+
+    # Single Ctrl+Z restores all 4 segments AND both replacement edits again!
+    assert win.perform_undo() is True
+    assert len(win.controller.manifest.segments) == 4
+    assert engine.rasters_equal(win.controller.composite_raster, comp_with_edits, "strict")
+
+    # Redo cleanly re-deletes all segments and reverts to original
+    assert win.perform_redo() is True
+    assert len(win.controller.manifest.segments) == 0
+    assert engine.rasters_equal(win.controller.composite_raster, base_arr, "strict")
+
+    # Drawing a fresh manual segment after Delete All starts cleanly at s0001
+    fresh = win.add_rect_segment(RectI(5, 5, 20, 20), name="Fresh")
+    assert fresh is not None and fresh.id == "s0001"
+
+    # Verify Delete All choice dialog wording & buttons (both with and without replaced edits)
+    dlg_all_rep = DeleteSegmentsDialog(
+        total_count=4, replaced_ids=["s0001", "s0004"], delete_all=True
+    )
+    qtbot.addWidget(dlg_all_rep)
+    assert dlg_all_rep.windowTitle() == "Delete All Segments"
+    assert "keep edited/replaced image" in dlg_all_rep.keep_btn.text().lower()
+    assert "revert" in dlg_all_rep.discard_btn.text().lower()
+    dlg_all_rep.keep_btn.click()
+    assert dlg_all_rep.choice == "keep"
+
+    dlg_all_plain = DeleteSegmentsDialog(total_count=4, replaced_ids=[], delete_all=True)
+    qtbot.addWidget(dlg_all_plain)
+    assert dlg_all_plain.keep_btn.isHidden() is True
+    dlg_all_plain.discard_btn.click()
+    assert dlg_all_plain.choice == "discard"

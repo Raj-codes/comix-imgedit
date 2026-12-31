@@ -443,12 +443,21 @@ class DeleteSegmentsCommand:
     keep_replacement_pixels: bool
     prev_base_crop_z: bytes | None = None
     new_base_crop_z: bytes | None = None
+    reset_layout_state: bool = False
+    prev_mode: str | None = None
+    prev_generator_dict: dict[str, Any] | None = None
+    prev_ownership_path: str | None = None
+    prev_ownership_id_table: dict[str, str] | None = None
+    prev_ownership_shape: tuple[int, int] | None = None
+    prev_ownership_z: bytes | None = None
+    prev_next_segment_seq: int | None = None
 
     @property
     def description(self) -> str:
         n = len(self.items)
-        mode = "keep pixels" if self.keep_replacement_pixels else "discard edits"
-        return f"Delete {n} segment(s) ({mode})"
+        mode = "keep pixels" if self.keep_replacement_pixels else "revert to original"
+        prefix = "Delete all" if self.reset_layout_state else "Delete"
+        return f"{prefix} {n} segment(s) ({mode})"
 
     def execute(self, doc: DocumentController) -> RectI | None:
         assert doc.manifest is not None
@@ -472,6 +481,14 @@ class DeleteSegmentsCommand:
             doc.patches.pop(sid, None)
             doc.masks.pop(sid, None)
 
+        if self.reset_layout_state:
+            doc.manifest.mode = "patch"
+            doc.manifest.generator = None
+            doc.manifest.ownership_path = None
+            doc.manifest.ownership_id_table = None
+            doc.ownership_map = None
+            doc.manifest.next_segment_seq = 1
+
         doc.refresh_composite_region(r)
         doc.persist_manifest()
         return r
@@ -491,6 +508,33 @@ class DeleteSegmentsCommand:
             restored_base[r.y : r.y2, r.x : r.x2] = crop
             doc.base_raster = replace(doc.base_raster, data=restored_base)
             doc._persist_base_raster_to_disk()
+
+        if self.reset_layout_state:
+            from comix_imgedit.contracts import GeneratorSpec
+
+            if self.prev_mode is not None:
+                doc.manifest.mode = self.prev_mode
+            doc.manifest.generator = (
+                GeneratorSpec.from_dict(copy.deepcopy(self.prev_generator_dict))
+                if self.prev_generator_dict is not None
+                else None
+            )
+            doc.manifest.ownership_path = self.prev_ownership_path
+            doc.manifest.ownership_id_table = (
+                dict(self.prev_ownership_id_table)
+                if self.prev_ownership_id_table is not None
+                else None
+            )
+            if self.prev_ownership_z is not None and self.prev_ownership_shape is not None:
+                doc.ownership_map = (
+                    np.frombuffer(zlib.decompress(self.prev_ownership_z), dtype=np.uint16)
+                    .reshape(self.prev_ownership_shape)
+                    .copy()
+                )
+            else:
+                doc.ownership_map = None
+            if self.prev_next_segment_seq is not None:
+                doc.manifest.next_segment_seq = self.prev_next_segment_seq
 
         for it in sorted(self.items, key=lambda x: x.index):
             seg = SegmentRecord.from_dict(copy.deepcopy(it.record_dict))
@@ -2414,15 +2458,50 @@ class DocumentController:
                 np.ascontiguousarray(new_crop, dtype=np.uint8).tobytes(), 1
             )
 
+        deleting_all = len(unique_ids) == len(self.manifest.segments)
+        prev_own_shape: tuple[int, int] | None = None
+        prev_own_z: bytes | None = None
+        if deleting_all and self.ownership_map is not None:
+            own_arr = np.ascontiguousarray(self.ownership_map, dtype=np.uint16)
+            prev_own_shape = (int(own_arr.shape[0]), int(own_arr.shape[1]))
+            prev_own_z = zlib.compress(own_arr.tobytes(), 1)
+
         cmd = DeleteSegmentsCommand(
             items=tuple(items),
             dirty_rect=dirty,
             keep_replacement_pixels=bool(keep_replacement_pixels and prev_base_z is not None),
             prev_base_crop_z=prev_base_z,
             new_base_crop_z=new_base_z,
+            reset_layout_state=deleting_all,
+            prev_mode=self.manifest.mode if deleting_all else None,
+            prev_generator_dict=(
+                self.manifest.generator.to_dict()
+                if (deleting_all and self.manifest.generator is not None)
+                else None
+            ),
+            prev_ownership_path=self.manifest.ownership_path if deleting_all else None,
+            prev_ownership_id_table=(
+                dict(self.manifest.ownership_id_table)
+                if (deleting_all and self.manifest.ownership_id_table is not None)
+                else None
+            ),
+            prev_ownership_shape=prev_own_shape,
+            prev_ownership_z=prev_own_z,
+            prev_next_segment_seq=self.manifest.next_segment_seq if deleting_all else None,
         )
         self.undo_stack.push_and_execute(cmd, self)
         return unique_ids
+
+    def delete_all_segments(self, *, keep_replacement_pixels: bool = False) -> list[str]:
+        """Undoably delete all segments at once, keeping edited pixels or reverting to original."""
+        self._require_open()
+        assert self.manifest is not None
+        if not self.manifest.segments:
+            return []
+        return self.delete_segments(
+            [s.id for s in self.manifest.segments],
+            keep_replacement_pixels=keep_replacement_pixels,
+        )
 
     # --- Foreground Protection / Multi-Fog Masking workflows ---
 
